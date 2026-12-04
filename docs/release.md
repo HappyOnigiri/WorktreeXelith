@@ -15,7 +15,6 @@ Goのリポジトリにバージョンを書いたmanifestを置かないため�
 ## リリースの流れ
 
 リリースの準備・公開は[HappyOnigiri/ReleaseActions](https://github.com/HappyOnigiri/ReleaseActions)の共通Actionへ委ね、Worktree Xelith側のworkflowは入力の受け口と成果物のビルドだけを持つ。
-例外は前回リリース以降のmerge済みPR数をmain宛PRへ知らせる`release-reminder.yml`である。
 
 `release.yml`は定期実行または手動実行で、リリースブランチとchangelogを本文に持つリリースPRを作る。
 定期実行と`automatic`を有効にした手動実行では、対象PRがない場合や既存のリリースPRがある場合はスキップし、作成したPRはCI成功後に同じコミットを指定して自動マージする。
@@ -27,7 +26,6 @@ Goのリポジトリにバージョンを書いたmanifestを置かないため�
 - `bump: auto`は前回リリース以降のマージ済みPRのタイトルから上げ幅を決め、breaking changeを見つけたらエラーで止まる。
   majorは`bump: major`か`version`の明示指定でしか上がらない。
 - `release.yml`と`publish-release.yml`は`contents:write`と`pull-requests:write`を持つPAT（repository secretの`GH_TOKEN`）を使う。
-  `release-reminder.yml`だけは`GITHUB_TOKEN`で足りる。
 - Publish Releaseは同時実行を直列化し、途中の実行をキャンセルしない。
   添付に失敗した場合はdraftのまま残り、同じworkflowの再実行で続行できる。
   公開済みのリリースを再実行しても成果物は上書きしない。
