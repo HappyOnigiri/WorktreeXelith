@@ -63,15 +63,7 @@ func (m *Manager) Restore(ctx context.Context, repo discovery.Repository, target
 		targetRun := func(env []string, input []byte, args ...string) (gitx.Result, error) {
 			return m.Preparer.RunGitInWorktree(ctx, target, targetIdentity, env, input, args...)
 		}
-		// recovery ref の一致検査はここだけで行う。
-		// lock の外で先に見ても object を使う時点までに変わり得るため、lock 取得後の一度に集約している。
-		for ref, want := range recoveryRefTargets(s) {
-			got, err := m.gitValue(ctx, string(repo.MainPath), nil, "rev-parse", "--verify", ref)
-			if err != nil || got != want {
-				return fmt.Errorf("recovery ref %s changed during restore", ref)
-			}
-		}
-		if err := m.verifySubmoduleCapsuleRefs(ctx, repo, submodules); err != nil {
+		if err := m.verifyRecoveryRefs(ctx, repo, s, submodules); err != nil {
 			return err
 		}
 		if err := m.Preparer.ValidateRestoringOwnership(ctx, repo, target, s.HeadOID, slotID); err != nil {
@@ -216,4 +208,14 @@ func (m *Manager) restoreOperationState(ctx context.Context, repo discovery.Repo
 		return fmt.Errorf("restore in-progress operation state: %w", err)
 	}
 	return nil
+}
+
+func (m *Manager) verifyRecoveryRefs(ctx context.Context, repo discovery.Repository, s state.Snapshot, submodules []state.SubmoduleSnapshot) error {
+	for ref, want := range recoveryRefTargets(s) {
+		got, err := m.gitValue(ctx, string(repo.MainPath), nil, "rev-parse", "--verify", ref)
+		if err != nil || got != want {
+			return fmt.Errorf("recovery ref %s changed during restore", ref)
+		}
+	}
+	return m.verifySubmoduleCapsuleRefs(ctx, repo, submodules)
 }

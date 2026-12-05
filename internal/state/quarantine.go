@@ -152,7 +152,8 @@ func (s *Store) QuarantineMissingRecoveryRef(ctx context.Context, ref string) er
 		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET state='QUARANTINED' WHERE id=? AND state<>'EXPIRED'`, sessionID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE slots SET state='QUARANTINED',failure_code='RECOVERY_REF_MISSING',updated_at=? WHERE id=(SELECT slot_id FROM sessions WHERE id=?) AND state<>'ARCHIVED'`, now(), sessionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE slots SET state='QUARANTINED',failure_code='RECOVERY_REF_MISSING',updated_at=? WHERE id=(SELECT slot_id FROM sessions WHERE id=?) AND state<>'ARCHIVED'
+ AND (owner_session_id=? OR (owner_session_id IS NULL AND NOT EXISTS (SELECT 1 FROM sessions newer WHERE newer.parent_session_id=? AND newer.slot_id=slots.id)))`, now(), sessionID, sessionID, sessionID); err != nil {
 			return err
 		}
 	}

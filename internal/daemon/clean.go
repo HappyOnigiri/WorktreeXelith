@@ -389,6 +389,10 @@ func (m *Manager) advancePending(ctx context.Context, run state.CleanRun, target
 	if m.skipNewlyProtectedTarget(ctx, run, target, slot.State) {
 		return
 	}
+	if slot.OwnerSessionID != "" && slot.OwnerSessionID != target.SessionID {
+		m.moveCleanTarget(ctx, run.ID, target, cleanTargetSkipped, "workspace owner changed after clear selected this slot")
+		return
+	}
 	sessionState := m.sessionStateOf(ctx, target.SessionID)
 	switch {
 	case slot.State == "ARCHIVED":
@@ -431,7 +435,7 @@ func (m *Manager) advancePending(ctx context.Context, run state.CleanRun, target
 		m.moveCleanTarget(ctx, run.ID, target, cleanTargetRemoving, "")
 		return
 	case strings.HasSuffix(run.Mode, "-discard"):
-		job, changed, err := m.store.ScheduleDiscardRemoval(ctx, slot.ID)
+		job, changed, err := m.reserveRemoval(ctx, slot.ID, "", true)
 		if err != nil {
 			m.failCleanTarget(ctx, run.ID, target, err.Error())
 			return
@@ -441,6 +445,9 @@ func (m *Manager) advancePending(ctx context.Context, run state.CleanRun, target
 			m.moveCleanTarget(ctx, run.ID, target, cleanTargetRemoving, "")
 			return
 		}
+	case slot.State == "SNAPSHOTTED" && slot.FailureCode == state.RetainedWorktreeChanged:
+		m.moveCleanTarget(ctx, run.ID, target, cleanTargetSkipped, "retained worktree changed after snapshot; use --discard to delete it")
+		return
 	case slot.State == "READY" || slot.State == "STALE" || slot.State == "SNAPSHOTTED":
 		if m.scheduleRemovalCandidate(ctx, slot.ID, slot.Path, target.SessionID, "clean removal scheduling failed").Scheduled == 1 {
 			m.moveCleanTarget(ctx, run.ID, target, cleanTargetRemoving, "")

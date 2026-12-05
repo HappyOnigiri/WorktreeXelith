@@ -120,28 +120,32 @@ func (m *Manager) openVerifiedWorkspaceArchive(ctx context.Context, id string) (
 	if err != nil {
 		return nil, err
 	}
-	rootSnapshot, found, err := m.store.WorkspaceSnapshot(ctx, session.ParentSessionID)
+	verified, err := m.verifyResumeWorkspaceArchive(ctx, session.ParentSessionID)
+	if err != nil {
+		m.quarantineWorkspaceArchiveFailure(ctx, id, err)
+	}
+	return verified, err
+}
+
+func (m *Manager) verifyResumeWorkspaceArchive(ctx context.Context, parentID string) (*verifiedWorkspaceArchive, error) {
+	rootSnapshot, found, err := m.store.WorkspaceSnapshot(ctx, parentID)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
-		_ = m.store.SetSlotState(ctx, id, []string{"RESTORING"}, "QUARANTINED", "SNAPSHOT_INCOMPLETE")
 		return nil, errors.New("multi-repository recovery snapshot has no workspace root archive")
 	}
 	archiveRoot, ok := m.rootForPath(rootSnapshot.ArchivePath)
 	if !ok {
-		_ = m.store.SetSlotState(ctx, id, []string{"RESTORING"}, "QUARANTINED", "SNAPSHOT_INCOMPLETE")
 		return nil, errors.New("workspace root recovery paths are outside known wx roots")
 	}
-	archiveRootHandle, closeArchiveRoot, archiveRootErr := m.existingRootDescriptor(archiveRoot)
-	if archiveRootErr != nil {
-		_ = m.store.SetSlotState(ctx, id, []string{"RESTORING"}, "QUARANTINED", "SNAPSHOT_INCOMPLETE")
-		return nil, fmt.Errorf("open workspace archive root: %w", archiveRootErr)
+	archiveRootHandle, closeArchiveRoot, err := m.existingRootDescriptor(archiveRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace archive root: %w", err)
 	}
 	verified, err := archive.OpenVerifiedWorkspaceSnapshotAt(ctx, archiveRoot, archiveRootHandle, rootSnapshot, time.Now())
 	if err != nil {
 		closeArchiveRoot()
-		m.quarantineWorkspaceArchiveFailure(ctx, id, err)
 		return nil, fmt.Errorf("verify workspace root snapshot: %w", err)
 	}
 	return &verifiedWorkspaceArchive{snapshot: verified, release: closeArchiveRoot}, nil
@@ -174,6 +178,12 @@ func (m *Manager) restoreSlot(ctx context.Context, id string, w discovery.Worksp
 		return err
 	}
 	defer releaseRoot()
+	preparer := m.newPreparer(m.Config(), slotState)
+	ctx, releaseSlot, err := preparer.LockSlot(ctx)
+	if err != nil {
+		return err
+	}
+	defer releaseSlot()
 	archiveManager := m.newArchiveManager(m.Config(), slotState)
 	// 復元でも post-checkout の出力を捨てない。復元は準備ではないので計測は積まず、warn と詳細ログだけを残す。
 	notices := &workspace.PrepareNotices{}
@@ -207,61 +217,15 @@ func (m *Manager) restoreSlot(ctx context.Context, id string, w discovery.Worksp
 	if len(repos) != len(resolved) {
 		return errors.New("restore repository metadata does not match resolved workspace")
 	}
-	for i, r := range resolved {
-		stored, err := m.store.SlotRepository(ctx, id, string(r.Repository.ID))
-		if err != nil {
-			return err
-		}
-		if stored.State == "READY" {
-			if err := archiveManager.Preparer.ValidateRestoringSlotWorktreeOwnership(ctx, r.Repository, stored.WorktreePath, r.OID, id); err != nil {
-				m.quarantineOwnershipFailure(id, []string{"RESTORING"}, err)
-				return err
-			}
-			continue
-		}
-		if stored.State == "RESTORE_RUNNING" {
-			if override := m.Config().RepositoryFor(string(w.Root), r.Repository.RelativePath, string(r.Repository.MainPath)); len(override.Prepare.Command) > 0 {
-				err := errors.New("restore preparation command completion is ambiguous after interruption")
-				_ = m.store.SetSlotState(ctx, id, []string{"RESTORING"}, "QUARANTINED", "RESTORE_AMBIGUOUS")
-				return err
-			}
-		} else if err := m.store.SetSlotRepositoryState(ctx, id, string(r.Repository.ID), []string{"RESTORING"}, "RESTORE_RUNNING"); err != nil {
-			return err
-		}
-		repositoryPath := repos[i].WorktreePath // #nosec G602 -- equal slice lengths are checked before the loop.
-		snapshot := snaps[string(r.Repository.ID)]
-		// 子の snapshot は archive が state を持たない形を保つため、ここで読んで値として渡す。
-		submodules, submodulesErr := m.store.SubmoduleSnapshots(ctx, snapshot.SessionID, string(r.Repository.ID))
-		if submodulesErr != nil {
-			return submodulesErr
-		}
-		if err := archiveManager.Restore(ctx, r.Repository, repositoryPath, id, snapshot, submodules); err != nil {
-			m.log.Error("restore failed", "slot_id", id, "repository_id", r.Repository.ID, "error", err)
-			var prepareErr *workspace.PrepareCommandError
-			if errors.As(err, &prepareErr) {
-				failureCode := "RESTORE_FAILED"
-				if prepareErr.FailureID != "" {
-					failureCode += ":" + prepareErr.FailureID
-				}
-				_ = m.store.SetSlotStateWithDetail(ctx, id, []string{"RESTORING"}, "QUARANTINED", failureCode, prepareErr.DetailPath)
-			} else if failureCode, detailPath, ok := gitFailureInfo("RESTORE", err, m.prepareDetailDir); ok {
-				_ = m.store.SetSlotStateWithDetail(ctx, id, []string{"RESTORING"}, "QUARANTINED", failureCode, detailPath)
-			} else {
-				_ = m.store.SetSlotState(ctx, id, []string{"RESTORING"}, "QUARANTINED", "RESTORE_FAILED")
-			}
-			return err
-		}
-		identity, identityErr := archiveManager.Preparer.WorktreeIdentity(repositoryPath)
-		if identityErr != nil {
-			m.quarantineOwnershipFailure(id, []string{"RESTORING"}, fmt.Errorf("%w: capture restored worktree identity: %w", state.ErrOwnership, identityErr))
-			return identityErr
-		}
-		if err := m.store.RecordSlotRepositoryIdentity(ctx, id, string(r.Repository.ID), identity); err != nil {
-			return err
-		}
-		if err := m.store.SetSlotRepositoryState(ctx, id, string(r.Repository.ID), []string{"RESTORE_RUNNING"}, "READY"); err != nil {
-			return err
-		}
+	if err := m.runRepositoryRestores(ctx, w, len(resolved), func(ctx context.Context, i int) error {
+		r := resolved[i]
+		started := time.Now()
+		err := m.restoreRepository(ctx, &archiveManager, id, w, r, repos[i], snaps[string(r.Repository.ID)])
+		m.log.Info("repository restore finished", "slot_id", id, "repository", r.Repository.RelativePath, "duration", time.Since(started), "error", err)
+		return err
+	}); err != nil {
+		m.recordRepositoryRestoreFailure(ctx, id, err)
+		return err
 	}
 	if w.Kind == "multi_repository" {
 		slot, err := m.store.Slot(ctx, id)
@@ -353,7 +317,7 @@ func snapshotsUsable(snaps []state.Snapshot, at time.Time) bool {
 	}
 	for _, snapshot := range snaps {
 		expires, err := time.Parse(time.RFC3339Nano, snapshot.ExpiresAt)
-		if err != nil || !expires.After(at) {
+		if err != nil || !expires.After(at) || snapshot.Status != "ARCHIVED" {
 			return false
 		}
 	}
@@ -451,6 +415,19 @@ func (m *Manager) Resume(ctx context.Context, oldID, agent string, pid int, fres
 	usable := false
 	var archivedWorkspace discovery.Workspace
 	if !fresh && old.State != "EXPIRED" {
+		slot, err := m.store.Slot(ctx, old.SlotID)
+		if err != nil {
+			return Lease{}, err
+		}
+		var unlock func()
+		ctx, unlock, err = m.newPreparer(m.Config(), slot).LockSlot(ctx)
+		if err != nil {
+			return Lease{}, err
+		}
+		defer unlock()
+		if err := m.store.CheckResumeInProgress(ctx, oldID); err != nil {
+			return Lease{}, err
+		}
 		archivedWorkspace, err = m.store.SessionWorkspace(ctx, oldID)
 		if err != nil {
 			return Lease{}, err
@@ -496,6 +473,9 @@ func (m *Manager) Resume(ctx context.Context, oldID, agent string, pid int, fres
 	generation, err := m.store.WorkspaceGeneration(ctx, string(w.ID))
 	if err != nil {
 		return Lease{}, err
+	}
+	if lease, err := m.tryRetainedResume(ctx, old, w, generation, snaps, agent, pid, opts); err != nil || lease.Ready {
+		return lease, err
 	}
 	lease, err := m.allocate(ctx, w, resolved, generation, agent, pid, opts.Lease, "RESTORING", oldID, opts.AgentSessionID)
 	if err != nil {

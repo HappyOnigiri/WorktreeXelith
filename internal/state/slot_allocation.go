@@ -27,12 +27,8 @@ func (s *Store) CreateSlotSession(ctx context.Context, slot Slot, repos []SlotRe
 		return Job{}, err
 	}
 	if jobKind == "RESTORE" && session.ParentSessionID != "" {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE parent_session_id=? AND state='RESTORING'`, session.ParentSessionID).Scan(&count); err != nil {
+		if err := checkResumeInProgress(tx.QueryRowContext(ctx, activeResumeQuery, session.ParentSessionID)); err != nil {
 			return Job{}, err
-		}
-		if count != 0 {
-			return Job{}, errors.New("session is already being restored")
 		}
 	}
 	t := now()
@@ -166,12 +162,8 @@ func (s *Store) RegisterReservedSlotSession(ctx context.Context, slotID string, 
 		return Job{}, err
 	}
 	if jobKind == "RESTORE" && session.ParentSessionID != "" {
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE parent_session_id=? AND state='RESTORING'`, session.ParentSessionID).Scan(&count); err != nil {
+		if err := checkResumeInProgress(tx.QueryRowContext(ctx, activeResumeQuery, session.ParentSessionID)); err != nil {
 			return Job{}, err
-		}
-		if count != 0 {
-			return Job{}, errors.New("session is already being restored")
 		}
 	}
 	t := now()

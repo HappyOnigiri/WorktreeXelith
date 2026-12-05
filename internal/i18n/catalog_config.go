@@ -185,9 +185,12 @@ var configCatalog = map[string]Entry{
 	"config.reuse_standby.description": {EN: "Overrides, for this workspace, whether a standby worktree may be updated to the requested commit and reused.", JA: "standby worktree を要求された commit へ更新して再利用してよいかを、この workspace だけ上書きします。"},
 	"config.reuse_standby.impact":      {EN: "Takes precedence over the global setting for this workspace only.", JA: "この workspace に限り、全体の設定より優先されます。"},
 
-	"config.fetch_default_branch.name":        {EN: "Fetch the default branch in this workspace", JA: "この workspace で既定ブランチを fetch する"},
-	"config.fetch_default_branch.description": {EN: "Overrides, for this workspace, whether wx fetches origin's default branch before leases that do not specify a branch.", JA: "branch を指定しない貸出の前に origin の既定ブランチを fetch するかを、この workspace だけ上書きします。"},
-	"config.fetch_default_branch.impact":      {EN: "A fast-forward origin commit can become the base of new or updated READY worktrees; explicit --branch leases are unchanged.", JA: "fast-forward した origin commit が新規または更新する READY worktree の起点になります。--branch を明示した貸出は変わりません。"},
+	"config.resume.parallel_repositories.name":        {EN: "Parallel repository restore", JA: "リポジトリを並列に復元する"},
+	"config.resume.parallel_repositories.description": {EN: "Restores repositories in the same workspace concurrently by default.", JA: "同じ workspace のリポジトリを並列に復元する。"},
+	"config.resume.parallel_repositories.impact":      {EN: "Disable this when hooks depend on repository restore order.", JA: "hook がリポジトリの復元順に依存する場合は無効にする。"},
+	"config.fetch_default_branch.name":                {EN: "Fetch the default branch in this workspace", JA: "この workspace で既定ブランチを fetch する"},
+	"config.fetch_default_branch.description":         {EN: "Overrides, for this workspace, whether wx fetches origin's default branch before leases that do not specify a branch.", JA: "branch を指定しない貸出の前に origin の既定ブランチを fetch するかを、この workspace だけ上書きします。"},
+	"config.fetch_default_branch.impact":              {EN: "A fast-forward origin commit can become the base of new or updated READY worktrees; explicit --branch leases are unchanged.", JA: "fast-forward した origin commit が新規または更新する READY worktree の起点になります。--branch を明示した貸出は変わりません。"},
 
 	"config.submodules.name":        {EN: "Prepare submodules in this workspace", JA: "この workspace で submodule を準備する"},
 	"config.submodules.description": {EN: "Overrides, for this workspace, whether submodules are checked out in the worktree.", JA: "worktree に submodule を用意するかを、この workspace だけ上書きします。"},

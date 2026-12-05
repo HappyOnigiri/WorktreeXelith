@@ -161,7 +161,7 @@ func (s *Store) MarkArchived(ctx context.Context, sessionID, slotID, expiry stri
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errors.New("session cannot be archived from its current state")
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE slots SET state='SNAPSHOTTED',updated_at=? WHERE id=? AND state IN ('DRAINING','SNAPSHOTTING','SNAPSHOTTED')`, now(), slotID)
+	res, err = tx.ExecContext(ctx, `UPDATE slots SET state='SNAPSHOTTED',updated_at=? WHERE id=? AND owner_session_id=? AND state IN ('DRAINING','SNAPSHOTTING','SNAPSHOTTED')`, now(), slotID, sessionID)
 	if err != nil {
 		return err
 	}
@@ -186,7 +186,7 @@ func (s *Store) BeginSnapshot(ctx context.Context, sessionID, slotID string) err
 	if n, _ := res.RowsAffected(); n != 1 {
 		return errors.New("session cannot begin snapshot from its current state")
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE slots SET state='SNAPSHOTTING',updated_at=? WHERE id=? AND state IN ('DRAINING','SNAPSHOTTING')`, now(), slotID)
+	res, err = tx.ExecContext(ctx, `UPDATE slots SET state='SNAPSHOTTING',updated_at=? WHERE id=? AND owner_session_id=? AND state IN ('DRAINING','SNAPSHOTTING')`, now(), slotID, sessionID)
 	if err != nil {
 		return err
 	}
@@ -249,7 +249,7 @@ func (s *Store) RecoveryRefExpectations(ctx context.Context, repositoryID string
 }
 
 func (s *Store) ExpiredSnapshots(ctx context.Context, before string) ([]Snapshot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT sn.id,sn.session_id,sn.repository_id,sn.head_oid,sn.head_recovery_ref,sn.index_tree_oid,sn.index_recovery_ref,sn.worktree_snapshot_oid,sn.worktree_recovery_ref,sn.git_state_oid,sn.git_state_recovery_ref,sn.conflict_oid,sn.conflict_recovery_ref,sn.status,sn.created_at,sn.expires_at FROM snapshots sn JOIN sessions se ON se.id=sn.session_id JOIN slots sl ON sl.id=se.slot_id WHERE se.state IN ('ARCHIVED','EXPIRED') AND sl.state='ARCHIVED' AND sn.status='ARCHIVED' AND sn.expires_at<=? AND NOT EXISTS (SELECT 1 FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=se.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING')) ORDER BY sn.session_id,sn.repository_id`, before)
+	rows, err := s.db.QueryContext(ctx, `SELECT sn.id,sn.session_id,sn.repository_id,sn.head_oid,sn.head_recovery_ref,sn.index_tree_oid,sn.index_recovery_ref,sn.worktree_snapshot_oid,sn.worktree_recovery_ref,sn.git_state_oid,sn.git_state_recovery_ref,sn.conflict_oid,sn.conflict_recovery_ref,sn.status,sn.created_at,sn.expires_at FROM snapshots sn JOIN sessions se ON se.id=sn.session_id JOIN slots sl ON sl.id=se.slot_id WHERE se.state IN ('ARCHIVED','EXPIRED') AND (sl.state='ARCHIVED' OR EXISTS (SELECT 1 FROM sessions newer WHERE newer.parent_session_id=se.id AND newer.slot_id=sl.id)) AND sn.status='ARCHIVED' AND sn.expires_at<=? AND NOT EXISTS (SELECT 1 FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=se.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING')) ORDER BY sn.session_id,sn.repository_id`, before)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +265,15 @@ func (s *Store) ExpiredSnapshots(ctx context.Context, before string) ([]Snapshot
 	return out, rows.Err()
 }
 
+const activeRestoreForSnapshot = `SELECT EXISTS(SELECT 1 FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=? AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING'))`
+
+// ActiveRestoreForSnapshot は GC の候補選択後に復元予約が加わったかを確認する。
+func (s *Store) ActiveRestoreForSnapshot(ctx context.Context, id string) (bool, error) {
+	var active bool
+	err := s.db.QueryRowContext(ctx, activeRestoreForSnapshot, id).Scan(&active)
+	return active, err
+}
+
 func (s *Store) ExpireSessionSnapshots(ctx context.Context, sessionID string) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
@@ -273,11 +282,11 @@ func (s *Store) ExpireSessionSnapshots(ctx context.Context, sessionID string) er
 		return err
 	}
 	defer tx.Rollback()
-	var activeRestore int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=? AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING')`, sessionID).Scan(&activeRestore); err != nil {
+	var activeRestore bool
+	if err := tx.QueryRowContext(ctx, activeRestoreForSnapshot, sessionID).Scan(&activeRestore); err != nil {
 		return err
 	}
-	if activeRestore != 0 {
+	if activeRestore {
 		return errors.New("recovery snapshot has an active restore job")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE session_id=?`, sessionID); err != nil {
@@ -299,7 +308,7 @@ func (s *Store) ExpireSessionSnapshots(ctx context.Context, sessionID string) er
 // ExpiredWorkspaceSnapshotSessions は repository snapshot を保存する前に中断した archive も回収候補にする。
 func (s *Store) ExpiredWorkspaceSnapshotSessions(ctx context.Context, before string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT ws.session_id FROM workspace_snapshots ws JOIN sessions se ON se.id=ws.session_id JOIN slots sl ON sl.id=se.slot_id
- WHERE sl.state='ARCHIVED' AND se.state IN ('ARCHIVED','EXPIRED') AND ws.expires_at<=?
+ WHERE (sl.state='ARCHIVED' OR EXISTS (SELECT 1 FROM sessions newer WHERE newer.parent_session_id=se.id AND newer.slot_id=sl.id)) AND se.state IN ('ARCHIVED','EXPIRED') AND ws.expires_at<=?
  AND NOT EXISTS (SELECT 1 FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=se.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING'))`, before)
 	if err != nil {
 		return nil, err

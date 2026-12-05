@@ -357,12 +357,12 @@ func (m *Manager) reclaimSlotsForForget(ctx context.Context, workspaceID string,
 		case "FAILED":
 			job, changed, err = m.store.ScheduleFailedSlotRemoval(ctx, slot.ID)
 		case "READY", "STALE":
-			job, changed, err = m.store.ScheduleRemoval(ctx, slot.ID, "")
+			job, changed, err = m.reserveRemoval(ctx, slot.ID, "", false)
 		case "SNAPSHOTTED":
 			if !discardRecovery {
 				continue
 			}
-			job, changed, err = m.store.ScheduleDiscardRemoval(ctx, slot.ID)
+			job, changed, err = m.reserveRemoval(ctx, slot.ID, "", true)
 		case "QUARANTINED":
 			if !discardRecovery {
 				continue

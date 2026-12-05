@@ -164,6 +164,14 @@
    元の会話との関係は agent が持つ履歴に限り、wx では分岐先を独立した貸出として保存する。
    初回の `SessionStart` で fork 元の ID を照合に使い、分岐先には新しい native ID を登録する。
 
+   保持期限内の worktree は、最後に使った session の保存内容と一致すれば、新しい session へ再貸出する。
+   同じ実体を使うため、Git が無視するファイルや worktree 固有の設定も引き継ぐ。
+   保存後の変更を検出した slot は自動回収から外し、理由とパスを daemon log に残す。
+
+   新しい worktree へ復元するときは、リポジトリごとに利用者向け実行枠を取って並列に処理する。
+   hook がリポジトリの復元順に依存する workspace は、`resume.parallel_repositories: false` で直列に戻せる。
+   全リポジトリと workspace root の復元が済んだ時点で貸し出す。
+
    会話IDを指定した再開は、worktreeを使うかを起動場所ではなく会話の側で決める。
    記録済みsessionの復元先は当時のworkspaceで起動場所と無関係なので、起動場所の方針は判断材料にならない。
    `-w` / `-n` / `-s`を明示した起動だけはその指定を優先し、この判定へ入らない。
@@ -190,7 +198,8 @@
    子の復元失敗は復元全体の失敗として扱い、原因を隔離に残す。中途半端に戻した子を黙って抱えるより、利用者が気づける方を選ぶ。
 
    再開前の`ResumeStatus`はarchive本文までは検証せず、`integrity`に`not_checked`を返す。
-   archive本文のSHA256はRESTORE予約でGC保護を得た後、復元workerがtargetを変える前に1度だけ検証し、検証済みdescriptorをそのまま展開へ渡す。
+   archive本文の SHA-256 は再貸出の照合時、または復元 worker が新しい worktree に書き込む前に検証する。
+   復元 worker は検証済み descriptor をそのまま展開へ渡す。
    破損・置換・読み取り障害は`SNAPSHOT_CORRUPT`で隔離する。
    これは`recovery=unavailable`を伴わないため、`resume.auto_fresh`や非端末でも新しいworktreeへ自動では倒れない。
 

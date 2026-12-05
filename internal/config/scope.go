@@ -82,9 +82,9 @@ func walkScopeFields(v reflect.Value, prefix string, visit func(key string, fiel
 		if prefix == "readiness" && tag == "progress" {
 			continue
 		}
-		// v2 の workspace repository_defaults と repository submodules は v2 editor
+		// workspace の repository_defaults・resume と repository submodules は v2 editor
 		// から扱う。flat API を使う caller 向けに legacy scope の key set は保つ。
-		if tag == "repository_defaults" {
+		if tag == "repository_defaults" || tag == "resume" {
 			continue
 		}
 		// onboarding は wx が書く実行記録で、legacy scope editor から変更する方針値ではない。

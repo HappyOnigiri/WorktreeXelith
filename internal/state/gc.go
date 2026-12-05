@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-type GCCandidate struct{ SlotID, SessionID, Path string }
+type GCCandidate struct{ SlotID, SessionID, Path, FailureCode string }
 
 type StandbyGCCandidate struct{ SlotID, WorkspaceID, Path, State string }
 
@@ -177,8 +177,9 @@ func (s *Store) ScheduleRemoval(ctx context.Context, slotID, sessionID string) (
 		return Job{}, false, err
 	}
 	job.WorkspaceID = workspaceID
-	res, err := tx.ExecContext(ctx, `UPDATE slots SET state='REMOVING',owner_session_id=NULL,updated_at=? WHERE id=? AND ((owner_session_id IS NULL AND state IN ('READY','STALE')) OR state='SNAPSHOTTED')
- AND NOT EXISTS (SELECT 1 FROM unsaved_submodules us WHERE us.slot_id=slots.id)`, now(), slotID)
+	res, err := tx.ExecContext(ctx, `UPDATE slots SET state='REMOVING',owner_session_id=NULL,updated_at=? WHERE id=? AND ((owner_session_id IS NULL AND state IN ('READY','STALE')) OR (state='SNAPSHOTTED' AND COALESCE(failure_code,'')<>?
+ AND COALESCE(owner_session_id,(SELECT id FROM sessions WHERE slot_id=slots.id ORDER BY archived_at DESC, id DESC LIMIT 1),'')=?))
+ AND NOT EXISTS (SELECT 1 FROM unsaved_submodules us WHERE us.slot_id=slots.id)`, now(), slotID, RetainedWorktreeChanged, sessionID)
 	if err != nil {
 		return Job{}, false, err
 	}
@@ -369,11 +370,14 @@ func (s *Store) ProtectedGCCandidates(ctx context.Context, floor string, before 
 }
 
 func (s *Store) endedWorktreeCandidates(ctx context.Context, floor string, before func(root string) string, protected bool) ([]GCCandidate, error) {
-	condition := "NOT EXISTS"
-	if protected {
-		condition = "EXISTS"
+	condition := `(COALESCE(sl.failure_code,'')=? OR EXISTS (SELECT 1 FROM unsaved_submodules us WHERE us.slot_id=sl.id))`
+	if !protected {
+		condition = "NOT " + condition
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT sl.id,se.id,rt.path||'/'||sl.rel_path,COALESCE(w.root_path,''),se.archived_at FROM slots sl JOIN roots rt ON rt.id=sl.root_id LEFT JOIN workspaces w ON w.id=sl.workspace_id JOIN sessions se ON se.slot_id=sl.id WHERE sl.state='SNAPSHOTTED' AND se.archived_at<=? AND `+condition+` (SELECT 1 FROM unsaved_submodules us WHERE us.slot_id=sl.id)`, floor)
+	rows, err := s.db.QueryContext(ctx, `SELECT sl.id,se.id,rt.path||'/'||sl.rel_path,COALESCE(w.root_path,''),se.archived_at,COALESCE(sl.failure_code,'')
+ FROM slots sl JOIN roots rt ON rt.id=sl.root_id LEFT JOIN workspaces w ON w.id=sl.workspace_id
+ JOIN sessions se ON se.id=COALESCE(sl.owner_session_id,(SELECT id FROM sessions WHERE slot_id=sl.id ORDER BY archived_at DESC, id DESC LIMIT 1))
+ WHERE sl.state='SNAPSHOTTED' AND se.archived_at<=? AND `+condition, floor, RetainedWorktreeChanged)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +386,7 @@ func (s *Store) endedWorktreeCandidates(ctx context.Context, floor string, befor
 	for rows.Next() {
 		var x GCCandidate
 		var root, archivedAt string
-		if err := rows.Scan(&x.SlotID, &x.SessionID, &x.Path, &root, &archivedAt); err != nil {
+		if err := rows.Scan(&x.SlotID, &x.SessionID, &x.Path, &root, &archivedAt, &x.FailureCode); err != nil {
 			return nil, err
 		}
 		if before != nil && archivedAt > before(root) {

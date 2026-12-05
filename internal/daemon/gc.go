@@ -254,12 +254,16 @@ func (m *Manager) scheduleStandbyRemovals(ctx context.Context, candidates []stat
 	return progress
 }
 
-// reportProtectedWorktrees は、未保全の submodule 作業のために残した終了 worktree を保留として報告する。
+// reportProtectedWorktrees は未保全の作業がある終了 worktree を保留として報告する。
 // 削除は予約しない。回収の出口は利用者が明示するコマンドだけである。
 func reportProtectedWorktrees(candidates []state.GCCandidate) gcProgress {
 	progress := newGCProgress()
 	for _, candidate := range candidates {
-		progress.addPending("worktree "+candidate.SlotID, "submodule work is not snapshotted; run wx doctor for the details, or wx clear --discard to delete it anyway", nil)
+		reason := "submodule work is not snapshotted; run wx doctor for the details, or wx clear --discard to delete it anyway"
+		if candidate.FailureCode == state.RetainedWorktreeChanged {
+			reason = "retained worktree changed after snapshot at " + candidate.Path + "; see the daemon log, or use wx clear --discard to delete it"
+		}
+		progress.addPending("worktree "+candidate.SlotID, reason, nil)
 	}
 	return progress
 }
@@ -296,7 +300,7 @@ func (m *Manager) scheduleQuarantinedRemovals(ctx context.Context, candidates []
 func (m *Manager) scheduleRemovalCandidate(ctx context.Context, slotID, path, sessionID, logMessage string) gcProgress {
 	progress := newGCProgress()
 	target := "worktree " + slotID
-	job, changed, err := m.store.ScheduleRemoval(ctx, slotID, sessionID)
+	job, changed, err := m.reserveRemoval(ctx, slotID, sessionID, false)
 	if err != nil {
 		m.log.Error(logMessage, "slot_id", slotID, "error", err)
 		progress.addFailed(target, logMessage, err)
@@ -311,6 +315,23 @@ func (m *Manager) scheduleRemovalCandidate(ctx context.Context, slotID, path, se
 	return progress
 }
 
+// reserveRemoval は読み取った候補と再貸出の照合を同じ slot 排他で調停する。
+func (m *Manager) reserveRemoval(ctx context.Context, slotID, sessionID string, discard bool) (state.Job, bool, error) {
+	slot, err := m.store.Slot(ctx, slotID)
+	if err != nil {
+		return state.Job{}, false, err
+	}
+	ctx, unlock, err := m.newPreparer(m.Config(), slot).LockSlot(ctx)
+	if err != nil {
+		return state.Job{}, false, err
+	}
+	defer unlock()
+	if discard {
+		return m.store.ScheduleDiscardRemoval(ctx, slotID)
+	}
+	return m.store.ScheduleRemoval(ctx, slotID, sessionID)
+}
+
 func (m *Manager) expireWorkspaceSnapshots(ctx context.Context, expiredSessions map[string][]state.Snapshot, archiveManager *archive.Manager) gcProgress {
 	progress := newGCProgress()
 	sessionIDs := make([]string, 0, len(expiredSessions))
@@ -320,91 +341,116 @@ func (m *Manager) expireWorkspaceSnapshots(ctx context.Context, expiredSessions 
 	sort.Strings(sessionIDs)
 	availability := map[string]error{}
 	for _, sessionID := range sessionIDs {
-		snapshots := expiredSessions[sessionID]
-		ok := true
-		var rootSnapshotOwner string
-		var rootSnapshotOwnerHandle *os.Root
-		var rootSnapshotOwnerRelease func()
-		var found bool
-		rootSnapshot, found, snapshotErr := m.store.WorkspaceSnapshot(ctx, sessionID)
-		if snapshotErr != nil {
-			progress.addPending("workspace snapshot "+sessionID, "snapshot metadata could not be read", snapshotErr)
-			ok = false
-		}
-		if found {
-			rootSnapshotOwner = strings.TrimSuffix(rootSnapshot.ArchivePath, string(filepath.Separator)+rootSnapshot.RelPath)
-			if !filepath.IsLocal(rootSnapshot.RelPath) || rootSnapshot.RelPath == "." {
-				progress.addFailed("workspace snapshot "+sessionID, "invalid registered snapshot path", errors.New("snapshot path is outside root"))
-				ok = false
-			} else {
-				var openErr error
-				rootSnapshotOwnerHandle, openErr = os.OpenRoot(rootSnapshotOwner)
-				if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
-					progress.addPending("workspace snapshot "+sessionID, "snapshot root could not be opened", openErr)
-					ok = false
-				}
-				if rootSnapshotOwnerHandle != nil {
-					rootSnapshotOwnerRelease = func() { _ = rootSnapshotOwnerHandle.Close() }
-				}
-			}
-		}
+		m.expireWorkspaceSnapshot(ctx, sessionID, expiredSessions[sessionID], archiveManager, availability, &progress)
+	}
+	return progress
+}
 
-		if !ok {
-			if rootSnapshotOwnerRelease != nil {
-				rootSnapshotOwnerRelease()
-			}
-			continue
-		}
-		for _, snapshot := range snapshots {
-			repo, err := m.store.Repository(ctx, snapshot.RepositoryID)
-			if err != nil {
-				progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "snapshot repository metadata could not be read", err)
+func (m *Manager) expireWorkspaceSnapshot(ctx context.Context, sessionID string, snapshots []state.Snapshot, archiveManager *archive.Manager, availability map[string]error, progress *gcProgress) {
+	session, err := m.store.SessionByID(ctx, sessionID)
+	if err != nil {
+		progress.addPending("snapshot "+sessionID, "snapshot session could not be read", err)
+		return
+	}
+	slot, err := m.store.Slot(ctx, session.SlotID)
+	if err != nil {
+		progress.addPending("snapshot "+sessionID, "snapshot slot could not be read", err)
+		return
+	}
+	ctx, unlock, err := m.newPreparer(m.Config(), slot).LockSlot(ctx)
+	if err != nil {
+		progress.addPending("snapshot "+sessionID, "snapshot slot is busy", err)
+		return
+	}
+	defer unlock()
+	active, err := m.store.ActiveRestoreForSnapshot(ctx, sessionID)
+	if err != nil || active {
+		progress.addPending("snapshot "+sessionID, "snapshot may be in use by restore", err)
+		return
+	}
+
+	ok := true
+	var rootSnapshotOwner string
+	var rootSnapshotOwnerHandle *os.Root
+	var rootSnapshotOwnerRelease func()
+	var found bool
+	rootSnapshot, found, snapshotErr := m.store.WorkspaceSnapshot(ctx, sessionID)
+	if snapshotErr != nil {
+		progress.addPending("workspace snapshot "+sessionID, "snapshot metadata could not be read", snapshotErr)
+		ok = false
+	}
+	if found {
+		rootSnapshotOwner = strings.TrimSuffix(rootSnapshot.ArchivePath, string(filepath.Separator)+rootSnapshot.RelPath)
+		if !filepath.IsLocal(rootSnapshot.RelPath) || rootSnapshot.RelPath == "." {
+			progress.addFailed("workspace snapshot "+sessionID, "invalid registered snapshot path", errors.New("snapshot path is outside root"))
+			ok = false
+		} else {
+			var openErr error
+			rootSnapshotOwnerHandle, openErr = os.OpenRoot(rootSnapshotOwner)
+			if openErr != nil && !errors.Is(openErr, os.ErrNotExist) {
+				progress.addPending("workspace snapshot "+sessionID, "snapshot root could not be opened", openErr)
 				ok = false
-				break
 			}
-			// 不在の source を snapshot ごとに Git へ渡さず、一巡に一度だけ確かめる。
-			availableErr, checked := availability[snapshot.RepositoryID]
-			if !checked {
-				info, statErr := os.Stat(string(repo.MainPath))
-				availableErr = statErr
-				if statErr == nil && !info.IsDir() {
-					availableErr = errors.New("source repository path is not a directory")
-				}
-				availability[snapshot.RepositoryID] = availableErr
-			}
-			if availableErr != nil {
-				progress.addPending("snapshot "+sessionID+"/"+snapshot.RepositoryID, "source repository is unavailable", availableErr)
-				ok = false
-				break
-			}
-			submodules, submodulesErr := m.store.SubmoduleSnapshots(ctx, sessionID, snapshot.RepositoryID)
-			if submodulesErr != nil {
-				progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "submodule snapshot metadata could not be read", submodulesErr)
-				ok = false
-				break
-			}
-			if err := archiveManager.DeleteSnapshotRefs(ctx, repo, snapshot, submodules); err != nil {
-				progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "snapshot recovery refs could not be deleted", err)
-				ok = false
-				break
-			}
-		}
-		if ok && rootSnapshot.SessionID != "" && rootSnapshotOwnerHandle != nil {
-			if err := removeRegisteredSnapshot(rootSnapshotOwnerHandle, rootSnapshot.RelPath); err != nil {
-				progress.addFailed("workspace snapshot "+sessionID, "workspace snapshot archive could not be deleted", err)
-				ok = false
-			}
-		}
-		if ok {
-			if err := m.store.ExpireSessionSnapshots(ctx, sessionID); err != nil {
-				progress.addFailed("snapshots "+sessionID, "snapshot metadata could not be expired", err)
-			} else {
-				progress.Completed++
+			if rootSnapshotOwnerHandle != nil {
+				rootSnapshotOwnerRelease = func() { _ = rootSnapshotOwnerHandle.Close() }
 			}
 		}
+	}
+
+	if !ok {
 		if rootSnapshotOwnerRelease != nil {
 			rootSnapshotOwnerRelease()
 		}
+		return
 	}
-	return progress
+	for _, snapshot := range snapshots {
+		repo, err := m.store.Repository(ctx, snapshot.RepositoryID)
+		if err != nil {
+			progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "snapshot repository metadata could not be read", err)
+			ok = false
+			break
+		}
+		// 不在の source を snapshot ごとに Git へ渡さず、一巡に一度だけ確かめる。
+		availableErr, checked := availability[snapshot.RepositoryID]
+		if !checked {
+			info, statErr := os.Stat(string(repo.MainPath))
+			availableErr = statErr
+			if statErr == nil && !info.IsDir() {
+				availableErr = errors.New("source repository path is not a directory")
+			}
+			availability[snapshot.RepositoryID] = availableErr
+		}
+		if availableErr != nil {
+			progress.addPending("snapshot "+sessionID+"/"+snapshot.RepositoryID, "source repository is unavailable", availableErr)
+			ok = false
+			break
+		}
+		submodules, submodulesErr := m.store.SubmoduleSnapshots(ctx, sessionID, snapshot.RepositoryID)
+		if submodulesErr != nil {
+			progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "submodule snapshot metadata could not be read", submodulesErr)
+			ok = false
+			break
+		}
+		if err := archiveManager.DeleteSnapshotRefs(ctx, repo, snapshot, submodules); err != nil {
+			progress.addFailed("snapshot "+sessionID+"/"+snapshot.RepositoryID, "snapshot recovery refs could not be deleted", err)
+			ok = false
+			break
+		}
+	}
+	if ok && rootSnapshot.SessionID != "" && rootSnapshotOwnerHandle != nil {
+		if err := removeRegisteredSnapshot(rootSnapshotOwnerHandle, rootSnapshot.RelPath); err != nil {
+			progress.addFailed("workspace snapshot "+sessionID, "workspace snapshot archive could not be deleted", err)
+			ok = false
+		}
+	}
+	if ok {
+		if err := m.store.ExpireSessionSnapshots(ctx, sessionID); err != nil {
+			progress.addFailed("snapshots "+sessionID, "snapshot metadata could not be expired", err)
+		} else {
+			progress.Completed++
+		}
+	}
+	if rootSnapshotOwnerRelease != nil {
+		rootSnapshotOwnerRelease()
+	}
 }

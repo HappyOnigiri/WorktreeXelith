@@ -126,16 +126,20 @@ type LeaseProgress struct {
 }
 
 // LeaseProgress は準備中の slot の現在位置を返す。認証は WaitReady と同じく session ID と token で行う。
-// slot ID は session ID と同じなので、貸出を持つ client だけが自分の準備を読める。
+// 再貸出で slot を引き継いだ後も、現在の owner だけが準備を読める。
 func (m *Manager) LeaseProgress(ctx context.Context, id, token string) (LeaseProgress, error) {
-	if _, err := m.store.Session(ctx, id, token); err != nil {
-		return LeaseProgress{}, err
-	}
-	slot, err := m.store.Slot(ctx, id)
+	session, err := m.store.Session(ctx, id, token)
 	if err != nil {
 		return LeaseProgress{}, err
 	}
-	active, running, ok := m.ActivePhase(id)
+	slot, err := m.store.Slot(ctx, session.SlotID)
+	if err != nil {
+		return LeaseProgress{}, err
+	}
+	if slot.OwnerSessionID != session.ID {
+		return LeaseProgress{}, errors.New("session no longer owns its workspace")
+	}
+	active, running, ok := m.ActivePhase(session.SlotID)
 	progress := LeaseProgress{State: slot.State, Running: running}
 	if ok {
 		progress.Phase = active.Name
@@ -147,15 +151,19 @@ func (m *Manager) LeaseProgress(ctx context.Context, id, token string) (LeasePro
 }
 
 func (m *Manager) waitReadiness(ctx context.Context, id, token string, early bool) error {
-	if _, err := m.store.Session(ctx, id, token); err != nil {
+	session, err := m.store.Session(ctx, id, token)
+	if err != nil {
 		return err
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		slot, err := m.store.Slot(ctx, id)
+		slot, err := m.store.Slot(ctx, session.SlotID)
 		if err != nil {
 			return err
+		}
+		if slot.OwnerSessionID != session.ID {
+			return errors.New("session no longer owns its workspace")
 		}
 		switch slot.State {
 		case "READY", "LEASED":

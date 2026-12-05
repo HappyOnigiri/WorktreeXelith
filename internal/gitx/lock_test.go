@@ -216,7 +216,7 @@ func TestWithLockWaiterIgnoresAMissingWaiter(t *testing.T) {
 	if WithLockWaiter(ctx, nil) != ctx {
 		t.Fatal("registering no waiter changed the context")
 	}
-	if lockWaiterFrom(ctx) != nil {
+	if LockWaiterFrom(ctx) != nil {
 		t.Fatal("a context without a waiter returned one")
 	}
 }

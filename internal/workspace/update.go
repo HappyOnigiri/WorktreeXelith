@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -265,6 +266,14 @@ func (p *Preparer) validateUpdatingOwnership(ctx context.Context, repo discovery
 		return err
 	}
 	return p.validateStateOwnershipWithIdentity(ctx, repo, target, slotID, identity, []string{"PREPARING"}, []string{"UPDATE_RUNNING"})
+}
+
+// ValidateRetainedLinks は共有 link の配置を照合する。copy の編集は保持する作業に含まれる。
+func ValidateRetainedLinks(root *os.Root, placements []state.Placement) error {
+	links := slices.DeleteFunc(slices.Clone(placements), func(placement state.Placement) bool {
+		return placement.Kind != "link"
+	})
+	return validateRecordedPlacements(root, links)
 }
 
 func validateRecordedPlacements(root *os.Root, placements []state.Placement) error {
