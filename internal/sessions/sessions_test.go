@@ -136,7 +136,7 @@ func TestListAcceptsCodexSessions(t *testing.T) {
 	}
 }
 
-func TestContinueReadsEachInvocationAndExcludesInUse(t *testing.T) {
+func TestContinueReadsEachInvocationAndIncludesInUse(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	cfg := config.Config{Paths: config.PathsConfig{Claude: config.ToolPathsConfig{Sessions: []string{root}}}}
@@ -158,8 +158,8 @@ func TestContinueReadsEachInvocationAndExcludesInUse(t *testing.T) {
 	}
 	scope.Annotations[identity.ComputeSessionStableID("claude", newID)] = Annotation{InUse: true}
 	target, found, err = Continue(context.Background(), cfg, opts)
-	if err != nil || !found || target.SessionID != oldID {
-		t.Fatalf("in-use excluded: %+v %v %v", target, found, err)
+	if err != nil || !found || target.SessionID != newID {
+		t.Fatalf("latest in-use session: %+v %v %v", target, found, err)
 	}
 	target, found, err = Lookup(context.Background(), cfg, "claude", outsideID)
 	if err != nil || !found || target.CWD != "/workspace-other" {
@@ -169,8 +169,8 @@ func TestContinueReadsEachInvocationAndExcludesInUse(t *testing.T) {
 		t.Fatalf("missing: %v %v", found, err)
 	}
 	scope.Annotations[identity.ComputeSessionStableID("claude", oldID)] = Annotation{InUse: true}
-	if _, found, err := Continue(context.Background(), cfg, opts); err != nil || found {
-		t.Fatalf("all in-use: %v %v", found, err)
+	if target, found, err := Continue(context.Background(), cfg, opts); err != nil || !found || target.SessionID != newID {
+		t.Fatalf("all in-use: %+v %v %v", target, found, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

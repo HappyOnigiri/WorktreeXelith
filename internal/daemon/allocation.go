@@ -106,7 +106,13 @@ func (m *Manager) allocateWithID(ctx context.Context, id, rootPath, rootID, toke
 	}
 	endReservation := m.beginReservation(id)
 	defer endReservation()
-	if err := m.store.ReserveSlot(ctx, state.Slot{ID: id, WorkspaceID: string(w.ID), Generation: generation, RootID: rootID, RelPath: relPath, OwnerSessionID: id, PrepareOverride: prepareOverride}); err != nil {
+	reservation := state.Slot{ID: id, WorkspaceID: string(w.ID), Generation: generation, RootID: rootID, RelPath: relPath, OwnerSessionID: id, PrepareOverride: prepareOverride}
+	if attrs.forkSource != nil {
+		err = m.store.ReserveForkSlot(ctx, reservation, *attrs.forkSource)
+	} else {
+		err = m.store.ReserveSlot(ctx, reservation)
+	}
+	if err != nil {
 		return Lease{}, state.IsIDCollision(err), err
 	}
 	quarantineReservation := func() {

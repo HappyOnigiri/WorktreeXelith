@@ -170,12 +170,13 @@ func (h Handler) dispatch(ctx context.Context, method string, raw json.RawMessag
 			Token                  string `json:"token"`
 			AgentSessionID         string `json:"agent_session_id"`
 			ReplacesAgentSessionID string `json:"replaces_agent_session_id"`
+			ForkSourceID           string `json:"fork_source_id"`
 			Source                 string `json:"source"`
 		}
 		if err := decode(raw, &p); err != nil {
 			return nil, err
 		}
-		primary, err := h.Manager.BindAgentSessionFromHook(ctx, p.SessionID, p.Token, p.AgentSessionID, p.Source, p.ReplacesAgentSessionID)
+		primary, err := h.Manager.bindAgentSessionFromHook(ctx, p.SessionID, p.Token, p.AgentSessionID, p.Source, p.ForkSourceID, p.ReplacesAgentSessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -490,6 +491,13 @@ func (h Handler) dispatchLease(ctx context.Context, method string, raw json.RawM
 		attrs.PullRequests = p.PullRequests
 		attrs.SSHEnvironment = p.SSHEnvironment
 		result, err := h.Manager.leaseWithPolicy(ctx, p.CWD, p.Branches, p.Agent, p.ClientPID, p.ForceWorktree, attrs)
+		return result, true, err
+	case "ForkLease":
+		var p rpc.ForkLeaseParams
+		if err := decode(raw, &p); err != nil {
+			return nil, true, err
+		}
+		result, err := h.Manager.ForkLease(i18n.WithLanguage(ctx, p.Language), p)
 		return result, true, err
 	case "Resume":
 		var p rpc.ResumeParams

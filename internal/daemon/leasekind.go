@@ -14,6 +14,7 @@ import (
 // Kind が空なら従来の agent 起動で、期限も親も持たない。
 // OwnerSessionID は wx new を呼んだ親 session で、親の終了で子貸出もまとめて返却する根拠になる。
 type leaseAttrs struct {
+	forkSource     *state.ForkSource
 	Kind           string
 	OwnerSessionID string
 	// OwnerPID は wx -n の起動元プロセスで、その終了がこの貸出の返却契機になる。

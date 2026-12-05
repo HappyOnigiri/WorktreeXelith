@@ -169,7 +169,7 @@ func TestPickerViewMarksSelectedItemAndStatus(t *testing.T) {
 	}
 }
 
-func TestPickerEnterRejectsInUseAndReturnsTarget(t *testing.T) {
+func TestPickerEnterSelectsInUseAndReturnsTarget(t *testing.T) {
 	items := []scanner.Session{
 		{Tool: "claude", SessionID: "busy-id", Title: "busy", StableID: "busy"},
 		{Tool: "codex", SessionID: "ready-id", Title: "ready", CWD: "/workspace", StableID: "ready"},
@@ -178,10 +178,13 @@ func TestPickerEnterRejectsInUseAndReturnsTarget(t *testing.T) {
 		Now:         fixedNow,
 		Annotations: map[string]Annotation{"busy": {Text: "作業中", InUse: true}},
 	})
+	if view := m.View().Content; !strings.Contains(view, "in use · launch a fork") {
+		t.Fatalf("fork hint missing: %q", view)
+	}
 	result, cmd := m.Update(keyPress("enter"))
-	m = result.(pickerModel)
-	if cmd != nil || m.statusID == "" || m.result.Resumable() {
-		t.Fatalf("in-use enter status=%q target=%+v cmd=%v", m.statusID, m.result, cmd)
+	selected := result.(pickerModel).result
+	if cmd == nil || !selected.Resumable() || selected.SessionID != "busy-id" {
+		t.Fatalf("in-use target=%+v cmd=%v", selected, cmd)
 	}
 
 	result, _ = m.Update(keyPress("down"))
