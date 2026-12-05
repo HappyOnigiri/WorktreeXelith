@@ -27,6 +27,7 @@ func DefaultsV2() Config {
 	legacy := defaultsLegacy()
 	trueValue, warm := legacy.Worktree.ReuseStandby, legacy.Pool.WarmPerWorkspace
 	fetchDefaultBranch := legacy.Worktree.FetchDefaultBranch
+	parallelRepositories := true
 	submodules := legacy.Worktree.Submodules
 	cow := legacy.Storage.COWMinSizeKiB
 	include := legacy.Includes.DefaultAgentRules
@@ -48,6 +49,7 @@ func DefaultsV2() Config {
 			Update: SystemUpdate{AutoCheck: &autoCheck, AutoApply: &autoApply}, Daemon: SystemDaemon{LoginShell: &loginShell},
 		},
 		WorkspaceDefaults: WorkspaceDefaults{
+			Resume:       WorkspaceResume{ParallelRepositories: &parallelRepositories},
 			Worktree:     legacy.Worktree.Undefined,
 			ReuseStandby: &trueValue, FetchDefaultBranch: &fetchDefaultBranch, WarmCount: &warm, Agent: WorkspaceAgent{AddDir: legacy.Agent.AddDir, CodexNoDaemon: &codexNoDaemon},
 			Retention: WorkspaceRetention{HotStandby: &legacy.Retention.HotStandby, EndedWorktree: &legacy.Retention.EndedWorktree},
@@ -399,6 +401,9 @@ func overlayWorkspaceDefaults(dst *WorkspaceDefaults, src WorkspaceDefaults, raw
 	if raw.has("workspace_defaults.fetch_default_branch", src.FetchDefaultBranch != nil) {
 		dst.FetchDefaultBranch = src.FetchDefaultBranch
 	}
+	if raw.has("workspace_defaults.resume.parallel_repositories", src.Resume.ParallelRepositories != nil) {
+		dst.Resume.ParallelRepositories = src.Resume.ParallelRepositories
+	}
 	if raw.has("workspace_defaults.warm_count", src.WarmCount != nil) {
 		dst.WarmCount = src.WarmCount
 	}
@@ -553,6 +558,7 @@ func (c Config) WorkspaceFor(root string) Workspace {
 		base.FetchDefaultBranch = d.FetchDefaultBranch
 		base.WarmCount = d.WarmCount
 		base.Agent = d.Agent
+		base.Resume = d.Resume
 		base.Retention = d.Retention
 		base.Discovery = d.Discovery
 		base.RepositoryDefaults = c.RepositoryDefaults
@@ -584,6 +590,9 @@ func mergeWorkspace(dst *Workspace, src Workspace) {
 	}
 	if src.WarmCount != nil {
 		dst.WarmCount = src.WarmCount
+	}
+	if src.Resume.ParallelRepositories != nil {
+		dst.Resume.ParallelRepositories = src.Resume.ParallelRepositories
 	}
 	if src.Agent.AddDir != "" {
 		dst.Agent.AddDir = src.Agent.AddDir

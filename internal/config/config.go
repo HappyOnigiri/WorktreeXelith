@@ -168,10 +168,11 @@ type SystemDiscovery struct {
 // WorkspaceDefaults は Workspace 設定の global 既定値である。list の nil
 // は組み込み既定値の継承、空 list は明示的な空を表す。
 type WorkspaceDefaults struct {
-	Worktree     string   `yaml:"worktree,omitempty"`
-	Copy         []string `yaml:"copy,omitempty"`
-	Link         []string `yaml:"link,omitempty"`
-	ReuseStandby *bool    `yaml:"reuse_standby,omitempty"`
+	Worktree     string          `yaml:"worktree,omitempty"`
+	Copy         []string        `yaml:"copy,omitempty"`
+	Link         []string        `yaml:"link,omitempty"`
+	ReuseStandby *bool           `yaml:"reuse_standby,omitempty"`
+	Resume       WorkspaceResume `yaml:"resume,omitempty"`
 	// FetchDefaultBranch は branch 未指定の貸出前に origin の既定 branch を fetch するかを決める。
 	// nil は組み込み既定値（false）を継承し、明示 false と未指定を区別する。
 	FetchDefaultBranch *bool              `yaml:"fetch_default_branch,omitempty"`
@@ -315,10 +316,11 @@ type SystemDaemon struct {
 }
 
 type Workspace struct {
-	Worktree     string   `yaml:"worktree,omitempty"`
-	Copy         []string `yaml:"copy,omitempty"`
-	Link         []string `yaml:"link,omitempty"`
-	ReuseStandby *bool    `yaml:"reuse_standby,omitempty"`
+	Worktree     string          `yaml:"worktree,omitempty"`
+	Copy         []string        `yaml:"copy,omitempty"`
+	Link         []string        `yaml:"link,omitempty"`
+	ReuseStandby *bool           `yaml:"reuse_standby,omitempty"`
+	Resume       WorkspaceResume `yaml:"resume,omitempty"`
 	// FetchDefaultBranch は workspace_defaults.fetch_default_branch をこの workspace だけ上書きする。
 	FetchDefaultBranch *bool `yaml:"fetch_default_branch,omitempty"`
 	// Submodules は workspace 個別の submodule 実体化方針で、nil のときは worktree.submodules を継承する。
@@ -343,6 +345,10 @@ type Workspace struct {
 	Onboarding RepositoryOnboarding `yaml:"onboarding,omitempty"`
 	// Discovered は dashboard が daemon status と config を統合するときだけ使う表示用印で、保存対象ではない。
 	Discovered bool `yaml:"-"`
+}
+
+type WorkspaceResume struct {
+	ParallelRepositories *bool `yaml:"parallel_repositories,omitempty"`
 }
 
 // WorkspaceAgent は agent 節の workspace 個別指定である。

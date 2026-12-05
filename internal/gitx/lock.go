@@ -30,7 +30,8 @@ func WithLockWaiter(ctx context.Context, waiter LockWaiter) context.Context {
 	return context.WithValue(ctx, lockWaiterKey{}, waiter)
 }
 
-func lockWaiterFrom(ctx context.Context) LockWaiter {
+// LockWaiterFrom は現在の実行枠を返す。
+func LockWaiterFrom(ctx context.Context) LockWaiter {
 	waiter, _ := ctx.Value(lockWaiterKey{}).(LockWaiter)
 	return waiter
 }
@@ -83,7 +84,7 @@ func (l *KeyedLocks) Acquire(ctx context.Context, key string) (context.Context, 
 	select {
 	case gate <- struct{}{}:
 	default:
-		waiter := lockWaiterFrom(ctx)
+		waiter := LockWaiterFrom(ctx)
 		if waiter != nil {
 			waiter.Release()
 		}

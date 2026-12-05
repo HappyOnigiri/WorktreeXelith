@@ -82,6 +82,7 @@ var catalogTexts = map[string]catalogText{
 	"copy":                                {"Workspace copy paths", "Paths copied from a non-Git workspace root into a slot.", "Changes preparation content and its fingerprint.", nil},
 	"link":                                {"Workspace link paths", "Paths linked back to a non-Git workspace root.", "The slot accesses source content directly.", nil},
 	"reuse_standby":                       {"Workspace standby reuse", "Overrides READY slot update policy for this workspace.", "Overrides the global standby reuse setting.", nil},
+	"resume.parallel_repositories":        {"Parallel repository restore", "Restores repositories in the same workspace concurrently by default.", "Disable this when hooks depend on repository restore order.", nil},
 	"fetch_default_branch":                {"Workspace default-branch fetch", "Fetches the origin default branch before branch-unspecified worktree leases for this workspace.", "A fast-forward remote commit becomes the base of new or updated READY worktrees; explicit --branch leases are unchanged.", nil},
 	"submodules":                          {"Workspace submodules", "Overrides submodule preparation for this workspace.", "Overrides the global submodule setting.", nil},
 	"warm_count":                          {"Workspace standby count", "READY slots maintained for this workspace.", "Zero disables automatic replenishment for this workspace.", nil},

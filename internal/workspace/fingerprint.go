@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -261,15 +262,21 @@ func sparseCheckoutSettings(ctx context.Context, git *gitx.Runner, repo discover
 		}
 		return false, false, nil, fmt.Errorf("resolve Git directory: %w", err)
 	}
-	enabled, err = gitConfigBool(ctx, git, mainPath, "core.sparseCheckout")
+	return readSparseSettings(func(args ...string) (gitx.Result, error) {
+		return git.Run(ctx, mainPath, args...)
+	})
+}
+
+func readSparseSettings(run func(...string) (gitx.Result, error)) (enabled, cone bool, patterns []byte, err error) {
+	enabled, err = sparseConfigBool(run, "core.sparseCheckout")
 	if err != nil || !enabled {
 		return enabled, false, nil, err
 	}
-	cone, err = gitConfigBool(ctx, git, mainPath, "core.sparseCheckoutCone")
+	cone, err = sparseConfigBool(run, "core.sparseCheckoutCone")
 	if err != nil {
 		return false, false, nil, err
 	}
-	result, err := git.Run(ctx, mainPath, "rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout")
+	result, err := run("rev-parse", "--path-format=absolute", "--git-path", "info/sparse-checkout")
 	if err != nil {
 		return false, false, nil, fmt.Errorf("resolve sparse checkout patterns: %w", err)
 	}
@@ -281,14 +288,11 @@ func sparseCheckoutSettings(ctx context.Context, git *gitx.Runner, repo discover
 	if errors.Is(err, os.ErrNotExist) {
 		return enabled, cone, nil, nil
 	}
-	if err != nil {
-		return false, false, nil, fmt.Errorf("read sparse checkout patterns: %w", err)
-	}
-	return enabled, cone, patterns, nil
+	return enabled, cone, patterns, err
 }
 
-func gitConfigBool(ctx context.Context, git *gitx.Runner, directory, key string) (bool, error) {
-	result, err := git.Run(ctx, directory, "config", "--includes", "--type=bool", "--default", "false", "--get", key)
+func sparseConfigBool(run func(...string) (gitx.Result, error), key string) (bool, error) {
+	result, err := run("config", "--includes", "--type=bool", "--default", "false", "--get", key)
 	if err != nil {
 		return false, fmt.Errorf("read Git config %s: %w", key, err)
 	}
@@ -300,6 +304,20 @@ func gitConfigBool(ctx context.Context, git *gitx.Runner, directory, key string)
 	default:
 		return false, fmt.Errorf("unexpected Git boolean config %s=%q", key, strings.TrimSpace(result.Stdout))
 	}
+}
+
+// ValidateRetainedSparse は保持した worktree に source と同じ sparse 条件が適用されていることを確かめる。
+func (p *Preparer) ValidateRetainedSparse(ctx context.Context, target, identity string, expected SparseCheckout) error {
+	enabled, cone, patterns, err := readSparseSettings(func(args ...string) (gitx.Result, error) {
+		return p.RunGitInWorktree(ctx, target, identity, nil, nil, args...)
+	})
+	if err != nil {
+		return err
+	}
+	if enabled != expected.enabled || enabled && (cone != expected.cone || !bytes.Equal(patterns, expected.patterns)) {
+		return errors.New("worktree sparse checkout conditions changed")
+	}
+	return nil
 }
 
 // fingerprintWorkspaceRoot は workspace root の rule と、その rule が配置する実体を hash 化する。

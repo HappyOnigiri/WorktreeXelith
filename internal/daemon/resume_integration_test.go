@@ -92,7 +92,7 @@ func TestLeaseArchiveAndRestorePreservesGitState(t *testing.T) {
 		details, detailsErr := store.StatusDiagnostics(ctx)
 		t.Fatalf("wait for native resume: %v; diagnostics=%+v diagnostics_error=%v", err, details, detailsErr)
 	}
-	nativeWorktree := boundWorktreePath(t, store, native.SessionID)
+	nativeWorktree := native.Path
 	if status := gitOutput(t, nativeWorktree, "status", "--porcelain"); !strings.Contains(status, "MM tracked.txt") || !strings.Contains(status, "?? untracked.txt") {
 		t.Fatalf("native restored status:\n%s", status)
 	}
@@ -151,7 +151,7 @@ func TestNativeResumeWaitsForInFlightSnapshot(t *testing.T) {
 		s.Config.Pool.PreparationConcurrency = 2
 		s.Config.Discovery.ReconcileInterval.Duration = time.Hour
 	})
-	store, m := f.Store, f.Manager
+	m := f.Manager
 	repo := filepath.Join(f.Root, "repo")
 	initGitRepo(t, repo)
 	ctx := context.Background()
@@ -178,7 +178,7 @@ func TestNativeResumeWaitsForInFlightSnapshot(t *testing.T) {
 	if err := waitReady(ctx, m, 15*time.Second, native.SessionID, native.Token); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(boundWorktreePath(t, store, native.SessionID), "pending.txt"))
+	data, err := os.ReadFile(filepath.Join(native.Path, "pending.txt"))
 	if err != nil || string(data) != "recover me\n" {
 		t.Fatalf("restored pending file=%q err=%v", data, err)
 	}

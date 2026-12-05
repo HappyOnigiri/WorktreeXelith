@@ -145,7 +145,8 @@ func (p *Preparer) validateExistingWorktreeOwned(ctx context.Context, repo disco
 			if interrupt := interrupted(detachedErr); interrupt != nil {
 				return interrupt
 			}
-			detached = detachedErr != nil
+			var gitErr *gitx.Error
+			detached = errors.As(detachedErr, &gitErr) && gitErr.Result.ExitCode == 1
 		}
 		if err != nil || strings.TrimSpace(head.Stdout) != oid || !detached {
 			return errors.New("HEAD is not the expected detached commit")
@@ -193,6 +194,11 @@ func (p *Preparer) ValidateReady(ctx context.Context, repo discovery.Repository,
 		return err
 	}
 	return p.validateTrackedClean(ctx, target)
+}
+
+// ValidateRetainedWorktree は保存時の HEAD と登録済みの slot・worktree の同一性を照合する。
+func (p *Preparer) ValidateRetainedWorktree(ctx context.Context, repo discovery.Repository, target, oid, slotID string) error {
+	return p.validateExistingWorktreeOwned(ctx, repo, target, oid, slotID, []string{"SNAPSHOTTED"}, []string{"READY"}, true)
 }
 
 // ValidateOwnership は index や working tree の clean を要求せず、physical および Git-administrative ownership invariant を検証する。

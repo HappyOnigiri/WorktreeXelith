@@ -45,7 +45,7 @@ func (m *Manager) SnapshotWithPersistence(ctx context.Context, repo discovery.Re
 	var capsules []SubmoduleCapsule
 	if err := m.Git.WithCommonDirLock(ctx, string(repo.CommonDir), func(ctx context.Context) error {
 		var err error
-		snapshot, unsaved, capsules, err = m.snapshotObjects(ctx, repo, worktree, sessionID, expiry)
+		snapshot, unsaved, capsules, err = m.snapshotObjects(ctx, repo, worktree, sessionID, expiry, nil)
 		return err
 	}); err != nil {
 		return state.Snapshot{}, nil, err
@@ -73,7 +73,7 @@ func addWorktreeArgs() []string {
 	return []string{"add", "-A", "--sparse"}
 }
 
-func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository, worktree, sessionID string, expiry time.Time) (state.Snapshot, []UnsavedSubmodule, []SubmoduleCapsule, error) {
+func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository, worktree, sessionID string, expiry time.Time, comparison *snapshotComparison) (state.Snapshot, []UnsavedSubmodule, []SubmoduleCapsule, error) {
 	if m.Preparer == nil {
 		return state.Snapshot{}, nil, nil, errors.New("snapshot requires a workspace preparer")
 	}
@@ -81,15 +81,23 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 	if err != nil {
 		return state.Snapshot{}, nil, nil, fmt.Errorf("%w: capture worktree identity before snapshot: %w", state.ErrOwnership, err)
 	}
-	worktreeValue := func(env []string, args ...string) (string, error) {
-		result, runErr := m.Preparer.RunGitInWorktree(ctx, worktree, worktreeIdentity, env, nil, args...)
-		if runErr != nil {
-			return "", runErr
-		}
-		return strings.TrimSpace(result.Stdout), nil
-	}
 	worktreeRun := func(env []string, input []byte, args ...string) (gitx.Result, error) {
+		if comparison != nil {
+			env = append([]string{"GIT_OPTIONAL_LOCKS=0"}, env...)
+			args = append([]string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}, args...)
+		}
 		return m.Preparer.RunGitInWorktree(ctx, worktree, worktreeIdentity, env, input, args...)
+	}
+	worktreeValue := outputOf(worktreeRun)
+	captureRun, captureValue := worktreeRun, worktreeValue
+	if comparison != nil {
+		var cleanup func()
+		captureRun, cleanup, err = scratchGit(worktreeRun)
+		if err != nil {
+			return state.Snapshot{}, nil, nil, err
+		}
+		defer cleanup()
+		captureValue = outputOf(captureRun)
 	}
 	head, err := worktreeValue(nil, "rev-parse", "HEAD")
 	if err != nil {
@@ -104,7 +112,7 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 	created := time.Now().UTC()
 	// 停止中の操作の制御ファイルは worktree 専用 gitdir にあり tree にも index にも現れないため、clean 判定より前に別途採取する。
 	// `rebase -i` の edit 停止は working tree が clean なので、下の短絡経路にも同じ値を載せる必要がある。
-	gitState, err := captureGitState(worktreeValue, worktreeRun, head)
+	gitState, err := captureGitState(captureValue, captureRun, head)
 	if err != nil {
 		return state.Snapshot{}, nil, nil, fmt.Errorf("capture in-progress operation state: %w", err)
 	}
@@ -126,7 +134,15 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 	}
 	// 親が gitlink を commit した後は status が clean になるため、検出と子の保存は clean・dirty の両分岐で走らせる。
 	reasons, modules := m.submoduleWork(ctx, repo, worktree, worktreeIdentity, statusOutput)
-	capsules := m.captureSubmodules(repo, worktreeValue, worktreeRun, sessionID, modules, reasons)
+	if comparison != nil {
+		for _, saved := range comparison.submodules {
+			// capsule の公開で source が子の HEAD を解決できるようになっても、保存済みの子は照合する。
+			if len(reasons[saved.Path]) == 0 {
+				reasons[saved.Path] = []string{ReasonMissingObject}
+			}
+		}
+	}
+	capsules := m.captureSubmodules(repo, worktreeValue, worktreeRun, sessionID, modules, reasons, comparison != nil)
 	unsaved := sortedUnsavedSubmodules(reasons)
 	if strings.TrimSpace(statusOutput) == "" {
 		headTree, err := worktreeValue(nil, "rev-parse", "HEAD^{tree}")
@@ -135,12 +151,12 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 		}
 		return state.Snapshot{ID: id, SessionID: sessionID, RepositoryID: string(repo.ID), HeadOID: head, HeadRef: headRef, IndexTreeOID: headTree, IndexRef: indexRef, WorktreeOID: head, WorktreeRef: worktreeRef, GitStateOID: gitState, GitStateRef: gitStateRef, ConflictRef: "", ConflictOID: "", Status: "ARCHIVED", CreatedAt: state.FormatTime(created), ExpiresAt: state.FormatTime(expiry)}, unsaved, capsules, nil
 	}
-	indexTree, conflict, err := captureConflictState(worktreeValue, worktreeRun, head)
+	indexTree, conflict, err := captureConflictState(captureValue, captureRun, head)
 	if err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
 	if conflict == "" {
-		indexTree, err = worktreeValue(nil, "write-tree")
+		indexTree, err = captureValue(nil, "write-tree")
 		if err != nil {
 			return state.Snapshot{}, nil, nil, fmt.Errorf("write index tree: %w", err)
 		}
@@ -156,26 +172,38 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 	}
 	defer cleanup()
 	env := []string{"GIT_INDEX_FILE=" + tmp}
-	if _, err := worktreeRun(env, nil, "read-tree", head); err != nil {
+	if _, err := captureRun(env, nil, "read-tree", head); err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
 	// HEAD に無い index entry を先に持ち込む。ignore 規則に一致する force-added path は、
 	// これが無いと一時 index から未追跡の ignored file に見え、add -A が作業内容ごと飛ばす。
-	if err := seedForceAddedEntries(worktreeRun, worktreeValue, env); err != nil {
+	if err := seedForceAddedEntries(captureRun, captureValue, env); err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
 	// 一時 index にも元 index と同じ flag を立ててから add するので、flag 付き path は HEAD の内容のまま記録される。
 	// add に pathspec を渡さないのは、pathspec が flag 付き path だけに一致すると git が sparse-checkout の逸脱として exit 1 にするためである。
-	if err := applyIndexFlags(worktreeRun, worktreeValue, env, flags); err != nil {
+	if err := applyIndexFlags(captureRun, captureValue, env, flags); err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
-	if _, err := worktreeRun(env, nil, addWorktreeArgs()...); err != nil {
+	if _, err := captureRun(env, nil, addWorktreeArgs()...); err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
-	worktreeTree, err := worktreeValue(env, "write-tree")
+	worktreeTree, err := captureValue(env, "write-tree")
 	if err != nil {
 		return state.Snapshot{}, nil, nil, err
 	}
+	if comparison == nil {
+		m.compactSnapshotLFS(ctx, repo, worktree, worktreeRun, env, head, worktreeTree)
+	}
+	commitRes, err := captureRun(recoveryCommitEnv(env), []byte("wx recovery snapshot\n"), "commit-tree", worktreeTree, "-p", head)
+	if err != nil {
+		return state.Snapshot{}, nil, nil, err
+	}
+	worktreeCommit := strings.TrimSpace(commitRes.Stdout)
+	return state.Snapshot{ID: id, SessionID: sessionID, RepositoryID: string(repo.ID), HeadOID: head, HeadRef: headRef, IndexTreeOID: indexTree, IndexRef: indexRef, WorktreeOID: worktreeCommit, WorktreeRef: worktreeRef, GitStateOID: gitState, GitStateRef: gitStateRef, ConflictOID: conflict, ConflictRef: conflictRef, Status: "ARCHIVED", CreatedAt: state.FormatTime(created), ExpiresAt: state.FormatTime(expiry)}, unsaved, capsules, nil
+}
+
+func (m *Manager) compactSnapshotLFS(ctx context.Context, repo discovery.Repository, worktree string, worktreeRun gitRunFunc, env []string, head, worktreeTree string) {
 	if candidates, candidateErr := snapshotLFSObjects(worktreeRun, env, head, worktreeTree); candidateErr != nil {
 		m.logLFSOptimizationWarning("collect changed LFS objects", candidateErr)
 	} else if len(candidates) > 0 {
@@ -183,12 +211,6 @@ func (m *Manager) snapshotObjects(ctx context.Context, repo discovery.Repository
 			m.logLFSOptimizationWarning("compact changed LFS objects", compactErr)
 		}
 	}
-	commitRes, err := worktreeRun(recoveryCommitEnv(env), []byte("wx recovery snapshot\n"), "commit-tree", worktreeTree, "-p", head)
-	if err != nil {
-		return state.Snapshot{}, nil, nil, err
-	}
-	worktreeCommit := strings.TrimSpace(commitRes.Stdout)
-	return state.Snapshot{ID: id, SessionID: sessionID, RepositoryID: string(repo.ID), HeadOID: head, HeadRef: headRef, IndexTreeOID: indexTree, IndexRef: indexRef, WorktreeOID: worktreeCommit, WorktreeRef: worktreeRef, GitStateOID: gitState, GitStateRef: gitStateRef, ConflictOID: conflict, ConflictRef: conflictRef, Status: "ARCHIVED", CreatedAt: state.FormatTime(created), ExpiresAt: state.FormatTime(expiry)}, unsaved, capsules, nil
 }
 
 // recoveryRefTargets は snapshot が公開する ref と object の対応を返し、index tree ref も含める。

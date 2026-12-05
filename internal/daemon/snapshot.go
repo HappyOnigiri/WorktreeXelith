@@ -101,7 +101,7 @@ func (m *Manager) snapshotSession(ctx context.Context, s state.Session) error {
 	if err != nil {
 		return err
 	}
-	if s.State == "ARCHIVED" && archivedSnapshotSlotState(slot.State) {
+	if s.State == "ARCHIVED" && (archivedSnapshotSlotState(slot.State) || slot.OwnerSessionID != s.ID) {
 		return nil
 	}
 	if slot.State == "DRAINING" || slot.State == "SNAPSHOTTING" {

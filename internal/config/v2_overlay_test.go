@@ -56,6 +56,8 @@ workspace_defaults:
   link:
     - node_modules
   reuse_standby: false
+  resume:
+    parallel_repositories: false
   fetch_default_branch: true
   warm_count: 3
   agent:

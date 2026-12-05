@@ -62,7 +62,7 @@ func submoduleGit(value gitValueFunc, run gitRunFunc, path string) (gitValueFunc
 // 子 1 件の失敗は snapshot 全体を失敗させず、その子を未保全の記録として残す。親の保存は既に済んでおり、
 // ここで失敗させると再開手段まで失うためである。
 // commentlint:allow-long -- 対象を絞る理由と、失敗を snapshot へ昇格させない理由を残す
-func (m *Manager) captureSubmodules(repo discovery.Repository, value gitValueFunc, run gitRunFunc, sessionID string, modules []workspace.Submodule, reasons map[string][]string) []SubmoduleCapsule {
+func (m *Manager) captureSubmodules(repo discovery.Repository, value gitValueFunc, run gitRunFunc, sessionID string, modules []workspace.Submodule, reasons map[string][]string, compare bool) []SubmoduleCapsule {
 	if len(reasons) == 0 {
 		return nil
 	}
@@ -76,7 +76,7 @@ func (m *Manager) captureSubmodules(repo discovery.Repository, value gitValueFun
 			// ローカル module が無い子は capsule の書込み先が無い。従来どおり未保全の記録に留める。
 			continue
 		}
-		capsule, nested, err := captureSubmodule(value, run, sessionID, string(repo.ID), module, moduleDir)
+		capsule, nested, err := captureSubmodule(value, run, sessionID, string(repo.ID), module, moduleDir, compare)
 		for _, path := range nested {
 			// 入れ子 submodule は wx が実体化しないため保存できない。保護だけを効かせるために記録へ加える。
 			reasons[module.Path+"/"+path.path] = append(reasons[module.Path+"/"+path.path], path.reasons...)
@@ -125,8 +125,16 @@ type nestedSubmodule struct {
 // captureSubmodule は子 1 件の HEAD・index・worktree・停止中の操作を capsule commit へ畳み、子の gitdir に ref を作る。
 // 未追跡 file と未 push commit は worktree tree と HEAD から到達できるため、この 1 本で一緒に保護される。
 // 公開（ローカル module への fetch）は行わない。親と同じく、DB へ記録してから publish するためである。
-func captureSubmodule(parentValue gitValueFunc, parentRun gitRunFunc, sessionID, repositoryID string, module workspace.Submodule, moduleDir string) (SubmoduleCapsule, []nestedSubmodule, error) {
+func captureSubmodule(parentValue gitValueFunc, parentRun gitRunFunc, sessionID, repositoryID string, module workspace.Submodule, moduleDir string, compare bool) (SubmoduleCapsule, []nestedSubmodule, error) {
 	value, run := submoduleGit(parentValue, parentRun, module.Path)
+	if compare {
+		scratch, cleanup, err := scratchGit(run)
+		if err != nil {
+			return SubmoduleCapsule{}, nil, err
+		}
+		defer cleanup()
+		run, value = scratch, outputOf(scratch)
+	}
 	gitDir, err := value(nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return SubmoduleCapsule{}, nil, fmt.Errorf("resolve submodule git directory: %w", err)
@@ -172,6 +180,9 @@ func captureSubmodule(parentValue gitValueFunc, parentRun gitRunFunc, sessionID,
 		IndexTreeOID: indexTree, WorktreeTreeOID: worktreeTree, GitStateOID: gitState,
 		CapsuleOID: strings.TrimSpace(capsuleCommit.Stdout), CapsuleRef: submoduleCapsuleRef(sessionID, repositoryID, module.Path),
 		ModuleDir: moduleDir, GitDir: gitDir,
+	}
+	if compare {
+		return capsule, nested, nil
 	}
 	// 公開は ref 名で取りに行くため、先に子の gitdir へ ref を作る。
 	// OID 指定の fetch は相手側の uploadpack.allowAnySHA1InWant に依存し、設定が無い環境で静かに失敗する。
