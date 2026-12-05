@@ -88,7 +88,7 @@ func TestResumeArgsForIntentBuildsCodexExecCommands(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := resumeArgsForIntent("codex", test.id, test.path, test.intent)
+			got := resumeArgsForIntent("codex", test.id, test.path, test.intent, false)
 			if !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("resumeArgsForIntent(%q, %q, %q, %#v)=%v, want %v", "codex", test.id, test.path, test.intent, got, test.want)
 			}
@@ -212,7 +212,7 @@ func TestResolveSessionScopeBuildsRootsStableIDsAndAnnotations(t *testing.T) {
 		text  string
 		inUse bool
 	}{
-		wantStableIDs[0]: {text: "in use", inUse: true},
+		wantStableIDs[0]: {inUse: true},
 		wantStableIDs[1]: {},
 		wantStableIDs[2]: {},
 		wantStableIDs[3]: {},
@@ -318,7 +318,7 @@ func TestResolveSessionScopeKeepsRestoringConversationInUse(t *testing.T) {
 			t.Fatal(err)
 		}
 		id := identity.ComputeSessionStableID("claude", "shared")
-		if a := scope.Annotations[id]; !a.InUse || a.Text != "in use" {
+		if a := scope.Annotations[id]; !a.InUse {
 			t.Fatalf("annotation=%+v", a)
 		}
 	}

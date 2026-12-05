@@ -95,10 +95,15 @@ func RunHook(ctx context.Context, event string, input io.Reader) error {
 		if replacesAgentSessionID != "" {
 			params["replaces_agent_session_id"] = replacesAgentSessionID
 		}
+		forkSource := os.Getenv("WX_FORK_SOURCE_ID")
+		if forkSource != "" {
+			params["fork_source_id"] = forkSource
+			idempotencyKey += ":fork:" + forkSource
+		}
 		if err := client.CallWithKey(ctx, "BindAgentSession", idempotencyKey, params, &response); err != nil {
 			return err
 		}
-		if !isInitialSessionStart(payload.Source) {
+		if !isInitialSessionStart(payload.Source) && !(payload.Source == "fork" && forkSource != "") {
 			return nil
 		}
 		writeWorkspaceNotice()

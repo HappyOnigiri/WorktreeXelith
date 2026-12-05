@@ -8,6 +8,7 @@ import (
 
 	"github.com/HappyOnigiri/WorktreeX/internal/daemon"
 	"github.com/HappyOnigiri/WorktreeX/internal/i18n"
+	"github.com/HappyOnigiri/WorktreeX/internal/rpc"
 	"github.com/HappyOnigiri/WorktreeX/internal/tui"
 )
 
@@ -30,6 +31,7 @@ type launchPlan struct {
 	target          resumeTarget
 	resuming        bool
 	fresh           bool
+	fork            bool
 	hooksReady      bool
 	setupResolved   bool
 	forceCold       bool
@@ -43,6 +45,28 @@ type launchPlan struct {
 	leaseKind      string
 	ownerSessionID string
 	ownerToken     string
+}
+
+func (c Client) launchLeaseRequest(plan launchPlan) (string, any) {
+	switch {
+	case plan.fork:
+		return "ForkLease", rpc.ForkLeaseParams{
+			WXSessionID: plan.target.WXSessionID, AgentSessionID: plan.target.AgentSessionID, Agent: plan.agent,
+			ClientPID: os.Getpid(), Branches: plan.branches, Fresh: plan.fresh, Language: c.Config.LanguageForRPC(),
+		}
+	case plan.resuming && plan.target.WXSessionID != "":
+		return "Resume", rpc.ResumeParams{
+			Agent: plan.rpcAgentKind(), AgentSessionID: plan.target.AgentSessionID, Branches: plan.branches, ClientPID: os.Getpid(), Fresh: plan.fresh,
+			LeaseKind: plan.leaseKind, LeaseOwnerSessionID: plan.ownerSessionID, LeaseOwnerToken: plan.ownerToken, WXSessionID: plan.target.WXSessionID,
+			Language: c.Config.LanguageForRPC(),
+		}
+	default:
+		return "ResolveAndLease", rpc.ResolveAndLeaseParams{
+			Agent: plan.rpcAgentKind(), Branches: plan.branches, PullRequests: plan.pullRequests, SSHEnvironment: pullRequestSSHEnvironment(plan.pullRequests), ClientPID: os.Getpid(), CWD: plan.leaseBaseCWD(), ForceCold: plan.forceCold, ForceWorktree: c.forceWorktree,
+			LeaseKind: plan.leaseKind, LeaseOwnerSessionID: plan.ownerSessionID, LeaseOwnerToken: plan.ownerToken,
+			Language: c.Config.LanguageForRPC(),
+		}
+	}
 }
 
 // leaseBaseCWD は貸出の基準になる cwd を返す。
@@ -172,7 +196,7 @@ func initialSetupPromptArgs(prompt string) []string {
 // 新しい worktree での再開が選ばれたかを返す。すでに fresh な起動と、再開でない起動は対象にしない。
 func (c Client) acceptsFreshWorkspace(ctx context.Context, plan launchPlan, err error) bool {
 	// 貸出コマンドは会話を持たないため、復元できないときの作り直しの確認も出さない。
-	if plan.leaseKind != "" || plan.fresh || !plan.resuming || plan.target.WXSessionID == "" || !daemon.IsRecoveryUnavailable(err) {
+	if plan.leaseKind != "" || plan.fork || plan.fresh || !plan.resuming || plan.target.WXSessionID == "" || !daemon.IsRecoveryUnavailable(err) {
 		return false
 	}
 	return c.confirmFreshResume(ctx, plan.target.WXSessionID, err.Error())

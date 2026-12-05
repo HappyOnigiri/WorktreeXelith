@@ -75,6 +75,15 @@ func (s *Store) CreateSlotSession(ctx context.Context, slot Slot, repos []SlotRe
 // ReserveSlot は物理 directory を作る前に slot の位置だけを台帳へ予約する。
 // owner_session_id はまだ存在しない session を指すが、待機枠と通常貸出の予約を区別するために使う。
 func (s *Store) ReserveSlot(ctx context.Context, slot Slot) error {
+	return s.reserveSlot(ctx, slot, nil)
+}
+
+// ReserveForkSlot は元の会話の照合と新しい slot の予約を同じ transaction で行う。
+func (s *Store) ReserveForkSlot(ctx context.Context, slot Slot, source ForkSource) error {
+	return s.reserveSlot(ctx, slot, &source)
+}
+
+func (s *Store) reserveSlot(ctx context.Context, slot Slot, source *ForkSource) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -84,6 +93,15 @@ func (s *Store) ReserveSlot(ctx context.Context, slot Slot) error {
 	defer tx.Rollback()
 	if err := assertNoActiveClean(ctx, tx); err != nil {
 		return err
+	}
+	if source != nil {
+		workspaceID, err := forkWorkspaceID(ctx, tx, *source)
+		if err != nil {
+			return err
+		}
+		if workspaceID != slot.WorkspaceID {
+			return errors.New("fork source workspace changed; select the conversation again")
+		}
 	}
 	if err := insertReservedSlotTx(ctx, tx, slot); err != nil {
 		return err

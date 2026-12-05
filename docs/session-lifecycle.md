@@ -156,8 +156,13 @@
    範囲外のtracked pathは実体を持たないので編集しようがなく、保存されるのは範囲外に新しく作られたものだけで、flag付きpathの扱いとは競合しない。
    resumeはsparse条件を保ったまま戻すので、範囲外でもHEADと差の無いpathは実体を持たないままになる。
 
-6. **再開** — `wx resume`、`claude --resume`、`codex resume`、`codex exec resume`はclientがagent session IDを解決し、`Resume`または`ResolveAndLease`へ合流させる。
-   選択した会話と明示的な`wx resume <wx-session-id>`は同じRESTORE経路を使う。
+6. **再開** — `wx resume`、`claude --resume`、`codex resume`、`codex exec resume`は client が会話を解決し、daemon に状態を問い合わせる。
+   使用中の会話は `ForkLease` で起動し、返却・保存中の会話は保存を待って復元する。
+   一覧からの選択や `--continue` / `--last` も同じ判定に合流する。
+
+   `ForkLease` は予約時に会話 ID と使用状態を照合し、登録済み workspace の起点から新しい slot を準備する。
+   元の会話との関係は agent が持つ履歴に限り、wx では分岐先を独立した貸出として保存する。
+   初回の `SessionStart` で fork 元の ID を照合に使い、分岐先には新しい native ID を登録する。
 
    会話IDを指定した再開は、worktreeを使うかを起動場所ではなく会話の側で決める。
    記録済みsessionの復元先は当時のworkspaceで起動場所と無関係なので、起動場所の方針は判断材料にならない。

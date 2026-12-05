@@ -47,6 +47,8 @@ func TestParseResumeIntentCodex(t *testing.T) {
 		{name: "value flag before lookup", args: []string{"resume", "--model", "opus", "session-id"}, want: resumeIntent{Kind: resumeIntentLookup, AgentSessionID: "session-id", Rest: []string{"--model", "opus"}}},
 		{name: "cd value is removed", args: []string{"resume", "--cd", "/tmp/work", "--all"}, want: resumeIntent{Kind: resumeIntentPicker, WidenScope: true}},
 		{name: "global cd value is removed", args: []string{"--cd", "/tmp/work", "resume", "session-id"}, want: resumeIntent{Kind: resumeIntentLookup, AgentSessionID: "session-id"}},
+		{name: "last keeps prompt", args: []string{"resume", "prompt", "--last"}, want: resumeIntent{Kind: resumeIntentContinueLatest, Rest: []string{"prompt"}}},
+		{name: "exec last keeps prompt", args: []string{"exec", "--json", "resume", "--last", "-o", "answer.txt", "prompt"}, want: resumeIntent{Kind: resumeIntentContinueLatest, CodexExec: true, Prefix: []string{"exec", "--json"}, Rest: []string{"-o", "answer.txt", "prompt"}}},
 		{name: "last and all", args: []string{"resume", "--last", "--all"}, want: resumeIntent{Kind: resumeIntentContinueLatest, WidenScope: true}},
 		{name: "exec resume lookup", args: []string{"exec", "resume", "session-id"}, want: resumeIntent{Kind: resumeIntentLookup, AgentSessionID: "session-id", Prefix: []string{"exec"}, CodexExec: true}},
 		{name: "exec resume continue", args: []string{"exec", "resume", "--last"}, want: resumeIntent{Kind: resumeIntentContinueLatest, Prefix: []string{"exec"}, CodexExec: true}},

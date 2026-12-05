@@ -277,10 +277,14 @@ func (m *Manager) BindAgentSession(ctx context.Context, id, token, agentID strin
 }
 
 func (m *Manager) BindAgentSessionFromHook(ctx context.Context, id, token, agentID, source string, replaces ...string) (bool, error) {
+	return m.bindAgentSessionFromHook(ctx, id, token, agentID, source, "", replaces...)
+}
+
+func (m *Manager) bindAgentSessionFromHook(ctx context.Context, id, token, agentID, source, forkSource string, replaces ...string) (bool, error) {
 	if _, err := m.store.Session(ctx, id, token); err != nil {
 		return false, err
 	}
-	primary, err := m.store.BindAgentSessionFromHook(ctx, id, agentID, source, replaces...)
+	primary, err := m.store.BindAgentSessionWithForkSource(ctx, id, agentID, source, forkSource, replaces...)
 	if err == nil && !primary {
 		m.log.Info("ignored an auxiliary Codex session start", "session_id", id, "agent_session_id", agentID, "source", source)
 	}

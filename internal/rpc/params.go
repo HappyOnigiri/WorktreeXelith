@@ -56,3 +56,14 @@ type UpdateStatusParams struct {
 	// 対話起動の CLI だけが true で呼び、TUI と wx update は常時表示・明示実行なので false で呼ぶ。
 	ClaimAnnouncement bool `json:"claim_announcement"`
 }
+
+// ForkLeaseParams は使用中の会話から独立した貸出を要求する。
+type ForkLeaseParams struct {
+	WXSessionID    string   `json:"wx_session_id"`
+	Agent          string   `json:"agent"`
+	AgentSessionID string   `json:"agent_session_id"`
+	ClientPID      int      `json:"client_pid"`
+	Branches       []string `json:"branches,omitempty"`
+	Fresh          bool     `json:"fresh,omitempty"`
+	Language       string   `json:"language,omitempty"`
+}

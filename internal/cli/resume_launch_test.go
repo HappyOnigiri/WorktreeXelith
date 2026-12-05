@@ -265,12 +265,14 @@ func TestRunAgentUnknownResumeIDPassesOriginalArgumentsThrough(t *testing.T) {
 }
 
 type resumeLaunchHandler struct {
-	mu      sync.Mutex
-	events  []string
-	params  map[string]json.RawMessage
-	history map[string][]json.RawMessage
-	lease   daemon.Lease
-	status  resumeStatus
+	mu           sync.Mutex
+	events       []string
+	params       map[string]json.RawMessage
+	history      map[string][]json.RawMessage
+	lease        daemon.Lease
+	status       resumeStatus
+	nextStatus   *resumeStatus
+	forkReleased bool
 	// policy は WorktreePolicy の応答である。零値は workspace を解決できなかったことを表す。
 	policy daemon.WorktreePolicyReply
 	// waitReadyErrors と leaseErrors は該当 method の応答を呼び出し順に決める。使い切った後は成功に戻る。
@@ -291,6 +293,10 @@ func (h *resumeLaunchHandler) Handle(ctx context.Context, method string, raw jso
 	}
 	h.params[method] = append(json.RawMessage(nil), raw...)
 	h.history[method] = append(h.history[method], append(json.RawMessage(nil), raw...))
+	status := h.status
+	if h.nextStatus != nil && len(h.history["ForkLease"]) > 0 {
+		status = *h.nextStatus
+	}
 	var injected error
 	if method == "WaitReady" && len(h.waitReadyErrors) > 0 {
 		injected = h.waitReadyErrors[0]
@@ -317,7 +323,9 @@ func (h *resumeLaunchHandler) Handle(ctx context.Context, method string, raw jso
 		if h.resumeErr != nil {
 			return nil, h.resumeErr
 		}
-		return h.status, nil
+		return status, nil
+	case "ForkLease":
+		return daemon.ForkLeaseReply{Lease: h.lease, SourceReleased: h.forkReleased}, nil
 	case "WorktreePolicy":
 		return h.policy, nil
 	case "Resume", "ResolveAndLease":
@@ -386,6 +394,7 @@ printf 'agent\n' >> "$WX_TEST_EVENT_RECORD"
 {
   printf 'pwd=%s\n' "$PWD"
   printf 'WX_RECOVERY_DISCARDED=%s\n' "${WX_RECOVERY_DISCARDED-}"
+  printf 'WX_FORK_SOURCE_ID=%s\n' "${WX_FORK_SOURCE_ID-}"
   printf 'args='
   printf '%s ' "$@"
   printf '\n'

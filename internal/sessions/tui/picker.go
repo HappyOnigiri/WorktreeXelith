@@ -18,7 +18,7 @@ import (
 // ErrCancelled は選択を確定せずに picker を終了したことを示す。
 var ErrCancelled = errors.New("session selection cancelled")
 
-// Annotation は一覧に付ける注記と、選択を禁止する使用中フラグを持つ。
+// Annotation は一覧に付ける注記と、分岐の案内を出す使用中フラグを持つ。
 type Annotation struct {
 	Text  string
 	InUse bool
@@ -305,10 +305,6 @@ func (m pickerModel) confirm() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	item := m.items[m.visible[m.selected]]
-	if item.annotation.InUse {
-		m.statusID = "tui.picker.in_use_blocked"
-		return m, nil
-	}
 	target := item.session.Target()
 	if !target.Resumable() {
 		m.statusID = "tui.picker.not_resumable"

@@ -329,7 +329,7 @@ func (m *Manager) ResumeStatus(ctx context.Context, oldID string) (map[string]an
 	}
 	pending := old.State == "RELEASING" || old.State == "SNAPSHOTTING"
 	expired := old.State == "EXPIRED"
-	if !pending && !expired {
+	if !pending && !expired && !sessionInUse(old.State) {
 		w, err := m.store.SessionWorkspace(ctx, oldID)
 		if err != nil {
 			return nil, err
@@ -435,7 +435,7 @@ func (m *Manager) Resume(ctx context.Context, oldID, agent string, pid int, fres
 	if !resumeAgentMatches(agent, old.AgentKind, opts.Lease.Kind, old.LeaseKind) {
 		return Lease{}, errors.New("resume agent does not match the original session")
 	}
-	if old.State == "STARTING" || old.State == "ACTIVE" || old.State == "RESTORING" || old.State == "UNBOUND" {
+	if sessionInUse(old.State) {
 		return Lease{}, errors.New("session has not been released yet")
 	}
 	snaps, err := m.store.Snapshots(ctx, oldID)

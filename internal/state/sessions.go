@@ -218,7 +218,12 @@ func (s *Store) BindAgentSession(ctx context.Context, id, agentID string, replac
 
 // BindAgentSessionFromHook は SessionStart の source に応じて native ID を紐付ける。
 // Codex の補助 thread は紐付けを変更せず、primary=false を返す。
-func (s *Store) BindAgentSessionFromHook(ctx context.Context, id, agentID, source string, replaces ...string) (primary bool, err error) {
+func (s *Store) BindAgentSessionFromHook(ctx context.Context, id, agentID, source string, replaces ...string) (bool, error) {
+	return s.BindAgentSessionWithForkSource(ctx, id, agentID, source, "", replaces...)
+}
+
+// BindAgentSessionWithForkSource は fork 元を初回登録の照合に使い、元の紐付けを維持する。
+func (s *Store) BindAgentSessionWithForkSource(ctx context.Context, id, agentID, source, forkSource string, replaces ...string) (primary bool, err error) {
 	if len(replaces) > 1 {
 		return false, errors.New("at most one agent session replacement source is allowed")
 	}
@@ -233,26 +238,32 @@ func (s *Store) BindAgentSessionFromHook(ctx context.Context, id, agentID, sourc
 		return false, err
 	}
 	defer tx.Rollback()
-	var kind, parent, sessionState, pending, currentAgentID string
-	if err := tx.QueryRowContext(ctx, `SELECT agent_kind,COALESCE(parent_session_id,''),state,COALESCE(pending_agent_session_id,''),COALESCE(agent_session_id,'') FROM sessions WHERE id=?`, id).Scan(&kind, &parent, &sessionState, &pending, &currentAgentID); err != nil {
+	var binding agentSessionBinding
+	if err := tx.QueryRowContext(ctx, `SELECT agent_kind,COALESCE(parent_session_id,''),state,COALESCE(pending_agent_session_id,''),COALESCE(agent_session_id,'') FROM sessions WHERE id=?`, id).Scan(&binding.kind, &binding.parent, &binding.state, &binding.pendingID, &binding.currentID); err != nil {
 		return false, err
 	}
-	claudeClear := kind == "claude" && source == "clear" && replacesAgentID == ""
-	claudeResume := kind == "claude" && source == "resume" && sessionState != "RESTORING" && currentAgentID != "" && currentAgentID != agentID
-	if (claudeClear && currentAgentID != agentID) || claudeResume {
+	if forkSource != "" {
+		replacesAgentID, err = binding.forkReplacement(forkSource, agentID, replacesAgentID)
+		if err != nil {
+			return false, err
+		}
+	}
+	claudeClear := binding.kind == "claude" && source == "clear" && replacesAgentID == ""
+	claudeResume := binding.kind == "claude" && source == "resume" && binding.state != "RESTORING" && binding.currentID != "" && binding.currentID != agentID
+	if (claudeClear && binding.currentID != agentID) || claudeResume {
 		// Claude の clear と resume には旧 ID がないため、この transaction で読んだ ID を置換元にする。
-		replacesAgentID = currentAgentID
+		replacesAgentID = binding.currentID
 	}
 	if replacesAgentID != "" {
 		// Rewind/fork が示す旧 ID が変化済みなら、遅れて届いた hook として拒否する。
-		if currentAgentID != replacesAgentID {
+		if binding.currentID != replacesAgentID {
 			return false, errors.New("agent session mapping changed before replacement")
 		}
 		var ownerID string
 		err := tx.QueryRowContext(ctx, `SELECT id FROM sessions WHERE agent_kind=? AND agent_session_id=? AND id<>?
 			UNION ALL
 			SELECT id FROM sessions WHERE ? AND agent_kind=? AND state='RESTORING' AND pending_agent_session_id=? AND id<>?
-			LIMIT 1`, kind, agentID, id, claudeResume, kind, agentID, id).Scan(&ownerID)
+			LIMIT 1`, binding.kind, agentID, id, claudeResume, binding.kind, agentID, id).Scan(&ownerID)
 		switch {
 		case err == nil:
 			return false, errors.New("replacement agent session is already bound")
@@ -270,8 +281,8 @@ func (s *Store) BindAgentSessionFromHook(ctx context.Context, id, agentID, sourc
 		}
 		return true, tx.Commit()
 	}
-	if sessionState == "RESTORING" {
-		if pending == agentID {
+	if binding.state == "RESTORING" {
+		if binding.pendingID == agentID {
 			res, err := tx.ExecContext(ctx, `UPDATE sessions SET started_at=COALESCE(started_at,?),last_heartbeat_at=? WHERE id=? AND state='RESTORING' AND pending_agent_session_id=?`, now(), now(), id, agentID)
 			if err != nil {
 				return false, err
@@ -285,11 +296,11 @@ func (s *Store) BindAgentSessionFromHook(ctx context.Context, id, agentID, sourc
 			return false, err
 		}
 	}
-	if kind == "codex" && parent == "" && sessionState == "ACTIVE" && currentAgentID != "" && currentAgentID != agentID && (source == "startup" || source == "fork") {
+	if binding.kind == "codex" && binding.parent == "" && binding.state == "ACTIVE" && binding.currentID != "" && binding.currentID != agentID && (source == "startup" || source == "fork") {
 		return false, nil
 	}
-	if parent != "" && !claudeClear {
-		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET agent_session_id=NULL WHERE agent_kind=? AND agent_session_id=? AND id<>?`, kind, agentID, id); err != nil {
+	if binding.parent != "" && !claudeClear {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET agent_session_id=NULL WHERE agent_kind=? AND agent_session_id=? AND id<>?`, binding.kind, agentID, id); err != nil {
 			return false, err
 		}
 	}

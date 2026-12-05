@@ -25,6 +25,15 @@ type resumeStatus struct {
 	State          string `json:"state"`
 }
 
+func resumeSourceInUse(state string) bool {
+	switch state {
+	case "STARTING", "ACTIVE", "RESTORING", "UNBOUND":
+		return true
+	default:
+		return false
+	}
+}
+
 // resumeUnavailableReason は当時のworktreeを使えないときに確認へ出す理由である。
 // 完全性を検証していない応答と、検証した結果として使えない応答を文面で区別する。
 func resumeUnavailableReason(status resumeStatus) string {
@@ -38,46 +47,87 @@ type resumeTarget struct {
 	Agent, AgentSessionID, WXSessionID, CWD string
 }
 
-func (c Client) ResolveSessionScope(ctx context.Context, root string) (sessions.PickerScope, error) {
+type resumeScope struct {
+	sessions.PickerScope
+	managedIDs map[string]string
+}
+
+func (c Client) ResolveSessionScope(ctx context.Context, root string) (resumeScope, error) {
 	if err := c.ensureDaemon(ctx); err != nil {
-		return sessions.PickerScope{}, err
+		return resumeScope{}, err
 	}
 	var wire daemon.WorkspaceScope
 	callCtx, cancel := context.WithTimeout(ctx, c.discoveryTimeout())
 	defer cancel()
 	if err := c.RPC.Call(callCtx, "WorkspaceScope", map[string]string{"cwd": root}, &wire); err != nil {
-		return sessions.PickerScope{}, i18n.WrapError(err, "cli.resume.history_failed", map[string]any{"Error": err.Error()})
+		return resumeScope{}, i18n.WrapError(err, "cli.resume.history_failed", map[string]any{"Error": err.Error()})
 	}
-	scope := sessions.PickerScope{Label: filepath.Base(wire.Root), Annotations: map[string]sessions.Annotation{}}
+	scope := resumeScope{
+		PickerScope: sessions.PickerScope{Label: filepath.Base(wire.Root), Annotations: map[string]sessions.Annotation{}},
+		managedIDs:  map[string]string{},
+	}
 	scope.Roots = append(scope.Roots, sessions.ScopeRoot{Prefix: wire.Root, Label: scope.Label})
 	for _, path := range wire.SlotPaths {
 		scope.Roots = append(scope.Roots, sessions.ScopeRoot{Prefix: path, Label: scope.Label})
 	}
 	for _, se := range wire.Sessions {
-		ids := []string{}
-		if id := identity.ComputeSessionStableID(se.Agent, se.AgentSessionID); id != "" {
-			ids = append(ids, id)
+		id := identity.ComputeSessionStableID(se.Agent, se.AgentSessionID)
+		if id == "" {
+			continue
 		}
-		scope.StableIDs = append(scope.StableIDs, ids...)
-		inUse := se.State == "STARTING" || se.State == "ACTIVE" || se.State == "RESTORING" || se.State == "UNBOUND"
-		text := ""
-		if inUse {
-			text = "in use"
+		scope.StableIDs = append(scope.StableIDs, id)
+		if _, exists := scope.managedIDs[id]; !exists && se.ID != "" {
+			scope.managedIDs[id] = se.ID
 		}
-		for _, id := range ids {
-			if _, exists := scope.Annotations[id]; !exists || inUse {
-				scope.Annotations[id] = sessions.Annotation{Text: text, InUse: inUse}
-			}
+		inUse := resumeSourceInUse(se.State)
+		if _, exists := scope.Annotations[id]; !exists || inUse {
+			scope.Annotations[id] = sessions.Annotation{InUse: inUse}
 		}
 	}
 	return scope, nil
+}
+
+func checkResumeIdentity(target resumeTarget, status resumeStatus) error {
+	if target.AgentSessionID != "" && target.AgentSessionID != status.AgentSessionID {
+		return i18n.NewError("cli.fork.source_changed", nil)
+	}
+	return nil
+}
+
+func (c Client) applyResumeStatus(ctx context.Context, plan *launchPlan, status resumeStatus) bool {
+	if plan.fork || plan.fresh || !status.Expired {
+		return true
+	}
+	if !c.confirmFreshResume(ctx, plan.target.WXSessionID, resumeUnavailableReason(status)) {
+		fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.resume_cancelled", nil))
+		return false
+	}
+	plan.fresh = true
+	return true
+}
+
+func (c Client) resumeAfterForkRelease(ctx context.Context, plan launchPlan) *launchPlan {
+	var status resumeStatus
+	if err := c.RPC.Call(ctx, "ResumeStatus", map[string]string{"wx_session_id": plan.target.WXSessionID}, &status); err != nil {
+		cliError(c, err)
+		return nil
+	}
+	if err := checkResumeIdentity(plan.target, status); err != nil {
+		cliError(c, err)
+		return nil
+	}
+	plan.fork = false
+	if !c.applyResumeStatus(ctx, &plan, status) {
+		return nil
+	}
+	return &plan
 }
 
 func (c Client) lookupManagedResume(ctx context.Context, agent, id string) (resumeTarget, bool, error) {
 	var status resumeStatus
 	err := c.RPC.Call(ctx, "ResumeStatus", map[string]string{"agent": agent, "agent_session_id": id}, &status)
 	if err == nil {
-		return resumeTarget{Agent: status.Agent, AgentSessionID: status.AgentSessionID, WXSessionID: status.WXSessionID}, true, nil
+		return resumeTarget{Agent: agent, AgentSessionID: id, WXSessionID: status.WXSessionID}, true, nil
 	}
 	if !strings.Contains(err.Error(), "no rows") {
 		return resumeTarget{}, false, err
@@ -114,7 +164,7 @@ func (c Client) resolveResume(ctx context.Context, agent, cwd string, intent res
 		var target sessions.ResumeTarget
 		if intent.Kind == resumeIntentContinueLatest {
 			// Continue は候補を絞るだけなので、--all では scope ごと外して全 workspace の最新を採る。
-			var selectedScope *sessions.PickerScope = &scope
+			var selectedScope *sessions.PickerScope = &scope.PickerScope
 			if intent.WidenScope {
 				selectedScope = nil
 			}
@@ -125,11 +175,12 @@ func (c Client) resolveResume(ctx context.Context, agent, cwd string, intent res
 			}
 		} else {
 			// picker には --all でも scope を渡し、初期表示だけ広げる。scope を捨てると Ctrl-A と注記が消える。
-			target, err = sessions.Pick(ctx, c.Config.System.Sessions, sessions.PickOptions{Tool: agent, Scope: &scope, StartWidened: intent.WidenScope, Language: c.Config.DisplayLanguage()})
+			target, err = sessions.Pick(ctx, c.Config.System.Sessions, sessions.PickOptions{Tool: agent, Scope: &scope.PickerScope, StartWidened: intent.WidenScope, Language: c.Config.DisplayLanguage()})
 		}
 		if err != nil {
 			return resumeTarget{}, false, err
 		}
+		// 選択中に ID が置き換わったときも、一覧で見えていた wx session を照合できるようにする。
 		resolved, found, err := c.lookupManagedResume(ctx, target.Tool, target.SessionID)
 		if err != nil {
 			return resumeTarget{}, false, err
@@ -137,7 +188,7 @@ func (c Client) resolveResume(ctx context.Context, agent, cwd string, intent res
 		if found {
 			return resolved, true, nil
 		}
-		return resumeTarget{Agent: target.Tool, AgentSessionID: target.SessionID, CWD: target.CWD}, true, nil
+		return resumeTarget{Agent: target.Tool, AgentSessionID: target.SessionID, CWD: target.CWD, WXSessionID: scope.managedIDs[target.StableID]}, true, nil
 	default:
 		return resumeTarget{}, false, i18n.NewError("cli.resume.unknown_intent", nil)
 	}
@@ -245,18 +296,54 @@ func shellQuote(path string) string {
 	return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
 }
 
+func (p launchPlan) resumeLaunchArgs(path string) []string {
+	intent := resumeIntent{Kind: p.intentKind, Prefix: p.intentPrefix, Rest: p.intentRest, CodexExec: p.intentCodexExec}
+	if p.explicitResume != "" {
+		switch {
+		case p.fork && p.agent == "claude":
+			intent.Rest = parseClaudeResumeIntent(p.args).Rest
+		case p.agent != "codex" || (!p.intentCodexExec && p.intentKind == resumeIntentNone):
+			intent.Prefix = nil
+			intent.Rest = p.args
+		case p.intentKind == resumeIntentNone:
+			if prefix, rest, ok := codexExecResumeParts(p.args); ok {
+				intent.Prefix, intent.Rest = prefix, rest
+			}
+		}
+	}
+	return resumeArgsForIntent(p.agent, p.target.AgentSessionID, path, intent, p.fork)
+}
+
 func resumeArgs(agent, id, path string, rest []string) []string {
-	return resumeArgsForIntent(agent, id, path, resumeIntent{Kind: resumeIntentNone, Rest: rest})
+	return resumeArgsForIntent(agent, id, path, resumeIntent{Kind: resumeIntentNone, Rest: rest}, false)
 }
 
 // resumeArgsForIntent は wx の復元先を agent の resume 形式へ組み立てる。
 // codex は native と exec で --cd と resume の位置が異なるため、解析時の前置引数を保ったまま差し込む。
-func resumeArgsForIntent(agent, id, path string, intent resumeIntent) []string {
+func resumeArgsForIntent(agent, id, path string, intent resumeIntent, isFork bool) []string {
+	command := "resume"
+	if isFork {
+		command = "fork"
+	}
 	if agent != "codex" {
 		if id == "" {
 			return append([]string(nil), intent.Rest...)
 		}
-		return append([]string{"--resume", id}, intent.Rest...)
+		args := []string{"--resume", id}
+		if isFork {
+			args = append(args, "--fork-session")
+			// Claude の boolean option は重複させず、-- の後ろのプロンプトはそのまま渡す。
+			for i, arg := range intent.Rest {
+				if arg == "--" {
+					return append(args, intent.Rest[i:]...)
+				}
+				if arg != "--fork-session" {
+					args = append(args, arg)
+				}
+			}
+			return args
+		}
+		return append(args, intent.Rest...)
 	}
 
 	prefix := stripCodexCDArgs(intent.Prefix)
@@ -267,11 +354,11 @@ func resumeArgsForIntent(agent, id, path string, intent resumeIntent) []string {
 				return rest
 			}
 			args := cloneResumeArgs(prefix)
-			args = append(args, "resume", "--cd", path)
+			args = append(args, command, "--cd", path)
 			return append(args, rest...)
 		}
 		args := cloneResumeArgs(prefix)
-		args = append(args, "resume", "--cd", path, id)
+		args = append(args, command, "--cd", path, id)
 		return append(args, rest...)
 	}
 
@@ -284,7 +371,7 @@ func resumeArgsForIntent(agent, id, path string, intent resumeIntent) []string {
 	args := append([]string(nil), prefix[:execIndex+1]...)
 	args = append(args, "--cd", path)
 	args = append(args, prefix[execIndex+1:]...)
-	args = append(args, "resume")
+	args = append(args, command)
 	if id != "" {
 		args = append(args, id)
 	}

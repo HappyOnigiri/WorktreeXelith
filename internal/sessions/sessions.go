@@ -137,9 +137,6 @@ func Continue(ctx context.Context, cfg config.Config, opts ContinueOptions) (Res
 		if !item.inScope {
 			continue
 		}
-		if opts.Scope != nil && opts.Scope.Annotations[item.session.StableID].InUse {
-			continue
-		}
 		return item.session.Target(), true, nil
 	}
 	return ResumeTarget{}, false, nil

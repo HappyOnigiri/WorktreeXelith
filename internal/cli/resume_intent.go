@@ -1,6 +1,9 @@
 package cli
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // resumeIntentKind はエージェント引数から抽出した resume 操作の種類である。
 type resumeIntentKind string
@@ -106,7 +109,7 @@ func parseCodexResumeIntent(args []string) resumeIntent {
 // parseCodexResumeTail は resume の後ろから wx が扱う指定を取り出す。
 func parseCodexResumeTail(args []string) resumeIntent {
 	intent := resumeIntent{Kind: resumeIntentPicker}
-	var sessionID string
+	firstPositional := -1
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -133,17 +136,20 @@ func parseCodexResumeTail(args []string) resumeIntent {
 				}
 				continue
 			}
-			if sessionID == "" {
-				sessionID = arg
-				intent.Kind = resumeIntentLookup
-				continue
+			if firstPositional < 0 {
+				firstPositional = len(intent.Rest)
 			}
 			intent.Rest = append(intent.Rest, arg)
 		}
 	}
-	if sessionID != "" {
+	// Codex の --last では最初の位置引数がプロンプトになる。
+	if intent.Kind != resumeIntentContinueLatest && firstPositional >= 0 {
 		intent.Kind = resumeIntentLookup
-		intent.AgentSessionID = sessionID
+		intent.AgentSessionID = intent.Rest[firstPositional]
+		intent.Rest = slices.Delete(intent.Rest, firstPositional, firstPositional+1)
+		if len(intent.Rest) == 0 {
+			intent.Rest = nil
+		}
 	}
 	return intent
 }
@@ -208,7 +214,7 @@ func codexResumeFlagTakesValue(arg string) bool {
 		return false
 	}
 	switch arg {
-	case "-c", "--config", "-m", "--model", "--cd", "-C", "--profile", "--sandbox", "--ask-for-approval", "--add-dir", "--image", "--output-last-message", "-p", "--enable", "--disable", "--local-provider", "--thread-source", "--output-schema", "--color":
+	case "-c", "--config", "-m", "--model", "--cd", "-C", "--profile", "--sandbox", "-s", "--ask-for-approval", "-a", "--add-dir", "--image", "-i", "--output-last-message", "-o", "-p", "--enable", "--disable", "--local-provider", "--thread-source", "--output-schema", "--color", "--remote", "--remote-auth-token-env", "--cyber-access-program", "--effort":
 		return true
 	default:
 		return false
@@ -228,6 +234,10 @@ func stripCodexCDArgs(args []string) []string {
 	clean := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			clean = append(clean, args[i:]...)
+			break
+		}
 		if codexResumeCDArg(arg) {
 			if !strings.Contains(arg, "=") && i+1 < len(args) {
 				i++
@@ -235,6 +245,10 @@ func stripCodexCDArgs(args []string) []string {
 			continue
 		}
 		clean = append(clean, arg)
+		if codexResumeFlagTakesValue(arg) && i+1 < len(args) {
+			i++
+			clean = append(clean, args[i])
+		}
 	}
 	if len(clean) == 0 {
 		return nil

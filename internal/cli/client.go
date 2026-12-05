@@ -192,8 +192,16 @@ func (c Client) runAgentResolved(ctx context.Context, agent string, args, branch
 					localizer.Localize("cli.resume.lease_not_agent", map[string]any{"SessionID": target.WXSessionID}))
 				return 2
 			}
+			plan.fork = resumeSourceInUse(status.State)
 			if plan.agent == "" {
 				plan.agent = status.Agent
+			} else if plan.fork && status.Agent != plan.agent {
+				cliError(c, i18n.NewError("cli.fork.agent_mismatch", nil))
+				return 1
+			}
+			if err := checkResumeIdentity(plan.target, status); err != nil {
+				cliError(c, err)
+				return 1
 			}
 			if explicitResume != "" && plan.agent == "codex" {
 				// agent 省略の wx resume は初回解析時に種別が分からないため、status 解決後に Codex の形を確定する。
@@ -207,12 +215,8 @@ func (c Client) runAgentResolved(ctx context.Context, agent string, args, branch
 			if plan.target.AgentSessionID == "" {
 				plan.target.AgentSessionID = status.AgentSessionID
 			}
-			if !plan.fresh && status.Expired {
-				if !c.confirmFreshResume(ctx, target.WXSessionID, resumeUnavailableReason(status)) {
-					fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.resume_cancelled", nil))
-					return 1
-				}
-				plan.fresh = true
+			if !c.applyResumeStatus(ctx, &plan, status) {
+				return 1
 			}
 		} else if target.CWD == "" {
 			localizer := cliLocalizer(c)
@@ -224,6 +228,10 @@ func (c Client) runAgentResolved(ctx context.Context, agent string, args, branch
 	// 復元できない worktree と、作り直せば済む worktree の失敗だけ 1 度だけやり直す。
 	// 2 度目の結果は成否にかかわらずそのまま返し、再試行を繰り返さない。
 	exit, relaunch := c.launch(ctx, plan)
+	if plan.fork && relaunch != nil {
+		// 返却と競合した fork は、通常の復元が持つ fresh の再試行枠を消費しない。
+		exit, relaunch = c.launch(ctx, *relaunch)
+	}
 	if relaunch == nil {
 		return exit
 	}
@@ -274,26 +282,7 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 		plan.forceCold = decision.ForceCold
 	}
 	var lease daemon.Lease
-	method := "ResolveAndLease"
-	newLease := func(cwd string) rpc.ResolveAndLeaseParams {
-		return rpc.ResolveAndLeaseParams{
-			Agent: plan.rpcAgentKind(), Branches: plan.branches, PullRequests: plan.pullRequests, SSHEnvironment: pullRequestSSHEnvironment(plan.pullRequests), ClientPID: os.Getpid(), CWD: cwd, ForceCold: plan.forceCold, ForceWorktree: c.forceWorktree,
-			LeaseKind: plan.leaseKind, LeaseOwnerSessionID: plan.ownerSessionID, LeaseOwnerToken: plan.ownerToken,
-			Language: c.Config.LanguageForRPC(),
-		}
-	}
-	params := any(newLease(plan.cwd))
-	switch {
-	case plan.resuming && plan.target.WXSessionID != "":
-		method = "Resume"
-		params = rpc.ResumeParams{
-			Agent: plan.rpcAgentKind(), AgentSessionID: plan.target.AgentSessionID, Branches: plan.branches, ClientPID: os.Getpid(), Fresh: plan.fresh,
-			LeaseKind: plan.leaseKind, LeaseOwnerSessionID: plan.ownerSessionID, LeaseOwnerToken: plan.ownerToken, WXSessionID: plan.target.WXSessionID,
-			Language: c.Config.LanguageForRPC(),
-		}
-	case plan.resuming:
-		params = newLease(plan.target.CWD)
-	}
+	method, params := c.launchLeaseRequest(plan)
 	operationKey, err := domain.NewID()
 	if err != nil {
 		reportStepError(cliLanguage(c), "cli.step.create_identity", err)
@@ -314,10 +303,19 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 	// 確認や結果の出力より前に必ず消す必要があるため、失敗経路でも都度 finish する。
 	waiting := c.startLeaseProgress()
 	defer waiting.finish()
-	if err := c.RPC.CallWithKey(leaseCtx, method, "launch:"+operationKey, params, &lease); err != nil {
+	var forkReply daemon.ForkLeaseReply
+	var result any = &lease
+	if plan.fork {
+		result = &forkReply
+	}
+	if err := c.RPC.CallWithKey(leaseCtx, method, "launch:"+operationKey, params, result); err != nil {
 		waiting.finish()
 		if interruptedDuringSetup(ctx, setupCtx) {
 			fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.interrupted", nil))
+			return 1, nil
+		}
+		if plan.fork && rpc.IsUnknownMethod(err) {
+			cliError(c, i18n.NewError("cli.fork.update_daemon", nil))
 			return 1, nil
 		}
 		if relaunch := c.relaunchPlan(ctx, plan, err); relaunch != nil {
@@ -325,6 +323,13 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 		}
 		cliError(c, err)
 		return 1, nil
+	}
+	if plan.fork {
+		if forkReply.SourceReleased {
+			waiting.finish()
+			return 1, c.resumeAfterForkRelease(setupCtx, plan)
+		}
+		lease = forkReply.Lease
 	}
 	setupCheck := plan.setupCheckRepositories
 	readiness := readinessForLease(c.Config, lease, plan.resuming, plan.leaseKind, plan.hooksReady, len(setupCheck) > 0)
@@ -350,20 +355,8 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 	defer close(heartbeatDone)
 	defer terminator.confirm(c, lease)
 	args := plan.args
-	// 貸出コマンドは会話 ID を argv へ渡す agent の作法を持たないため、引数はそのまま実行する。
 	if plan.resuming && plan.leaseKind == "" {
-		intent := resumeIntent{Kind: plan.intentKind, Prefix: plan.intentPrefix, Rest: plan.intentRest, CodexExec: plan.intentCodexExec}
-		if plan.explicitResume != "" {
-			if plan.agent != "codex" || (!plan.intentCodexExec && plan.intentKind == resumeIntentNone) {
-				intent.Prefix = nil
-				intent.Rest = plan.args
-			} else if plan.intentKind == resumeIntentNone {
-				if prefix, rest, ok := codexExecResumeParts(plan.args); ok {
-					intent.Prefix, intent.Rest = prefix, rest
-				}
-			}
-		}
-		args = resumeArgsForIntent(plan.agent, plan.target.AgentSessionID, lease.Path, intent)
+		args = plan.resumeLaunchArgs(lease.Path)
 	}
 	// 複数 repository の workspace では CWD が repository の親になるため、配下の agent 資産は --add-dir でしか読まれない。
 	// 貸出コマンドは agent ではなく、この引数の作法を持たない。
@@ -371,7 +364,9 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 		args = addDirArgs(leaseAddDirs(c.Config, lease), args)
 	}
 	envOverrides := []string{"WX_SESSION_ID=" + lease.SessionID, "WX_SESSION_TOKEN=" + lease.Token, "WX_DAEMON_SOCKET=" + c.RPC.Socket, "WX_WORKSPACE_ROOT=" + lease.Path, "WX_SOURCE_WORKSPACE=" + lease.SourceWorkspace, "WX_READINESS_TIMEOUT=" + leaseReadinessTimeout(c.Config, lease).String(), "WX_SOURCE_CWD=" + plan.cwd}
-	if plan.fresh {
+	if plan.fork {
+		envOverrides = append(envOverrides, "WX_FORK_SOURCE_ID="+plan.target.AgentSessionID)
+	} else if plan.fresh {
 		envOverrides = append(envOverrides, "WX_RECOVERY_DISCARDED=1")
 	}
 	env := childEnvironment(os.Environ(), envOverrides)
@@ -425,9 +420,16 @@ func (c Client) launch(ctx context.Context, plan launchPlan) (int, *launchPlan) 
 	if plan.leaseKind == "" {
 		args = codexNoDaemonArgs(plan.agent, c.Config.CodexNoDaemonForWorkspace(lease.SourceWorkspace), args)
 	}
+	if plan.fork {
+		fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.fork.launch", map[string]any{"Path": lease.Path}))
+	}
 	// ここから先の signal は agent へ中継するので、準備待ち用の捕捉は返す。
 	stopSetupSignals()
-	return c.startAgent(ctx, plan.agent, lease, args, env, terminator), nil
+	exit := c.startAgent(ctx, plan.agent, lease, args, env, terminator)
+	if plan.fork && exit != 0 {
+		fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.fork.agent_failed", map[string]any{"Agent": plan.agent, "Code": exit}))
+	}
+	return exit, nil
 }
 
 // startAgent は lease の inode に束縛した CWD で agent を起動し、終了 status を返す。
@@ -577,6 +579,7 @@ var wxChildEnvironmentKeys = map[string]struct{}{
 	"WX_READINESS_TIMEOUT":  {},
 	"WX_SOURCE_CWD":         {},
 	"WX_RECOVERY_DISCARDED": {},
+	"WX_FORK_SOURCE_ID":     {},
 	envDirectRoot:           {},
 	envDirectOwnerPID:       {},
 }
