@@ -31,8 +31,14 @@ func TestRetainedLeaseAllowsOlderSnapshotToExpireDuringNewLease(t *testing.T) {
 	if err != nil || !leased {
 		t.Fatalf("lease retained slot: %t, %v", leased, err)
 	}
-	if old, err := store.ExpiredSnapshots(ctx, FormatTime(time.Now().Add(2*time.Hour))); err != nil || len(old) != 1 || old[0].ID != snapshot.ID {
-		t.Fatalf("past snapshot should be eligible for expiration: %+v, %v", old, err)
+	if _, err := store.db.ExecContext(ctx, `UPDATE snapshots SET expires_at=? WHERE id=?`, past, snapshot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.QuarantineMissingRecoveryRef(ctx, snapshot.HeadRef); err != nil {
+		t.Fatal(err)
+	}
+	if old, err := store.ExpiredSnapshots(ctx, now()); err != nil || len(old) != 1 || old[0].ID != snapshot.ID {
+		t.Fatalf("past snapshot should remain eligible after ref removal: %+v, %v", old, err)
 	}
 	if err := store.ExpireSessionSnapshots(ctx, parent); err != nil {
 		t.Fatal(err)

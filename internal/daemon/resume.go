@@ -412,6 +412,11 @@ func (m *Manager) Resume(ctx context.Context, oldID, agent string, pid int, fres
 			return Lease{}, err
 		}
 	}
+	ctx, unlockWorkspace, err := m.lockWorkspaceRecovery(ctx, old.WorkspaceID)
+	if err != nil {
+		return Lease{}, err
+	}
+	defer unlockWorkspace()
 	usable := false
 	var archivedWorkspace discovery.Workspace
 	if !fresh && old.State != "EXPIRED" {
@@ -482,6 +487,11 @@ func (m *Manager) Resume(ctx context.Context, oldID, agent string, pid int, fres
 		return Lease{}, err
 	}
 	return lease, nil
+}
+
+// lockWorkspaceRecovery は復元予約と復元資産の破棄を調停する。slot 排他が必要な経路はこの排他を先に取る。
+func (m *Manager) lockWorkspaceRecovery(ctx context.Context, workspaceID string) (context.Context, func(), error) {
+	return m.slotLocks.Acquire(ctx, "workspace-recovery\x00"+workspaceID)
 }
 
 // waitForSnapshot は session の保存完了を待つ。

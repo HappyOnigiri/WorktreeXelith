@@ -352,6 +352,12 @@ func (m *Manager) expireWorkspaceSnapshot(ctx context.Context, sessionID string,
 		progress.addPending("snapshot "+sessionID, "snapshot session could not be read", err)
 		return
 	}
+	ctx, unlockWorkspace, err := m.lockWorkspaceRecovery(ctx, session.WorkspaceID)
+	if err != nil {
+		progress.addPending("snapshot "+sessionID, "workspace recovery is busy", err)
+		return
+	}
+	defer unlockWorkspace()
 	slot, err := m.store.Slot(ctx, session.SlotID)
 	if err != nil {
 		progress.addPending("snapshot "+sessionID, "snapshot slot could not be read", err)

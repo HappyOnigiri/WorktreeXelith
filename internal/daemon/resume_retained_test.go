@@ -194,6 +194,39 @@ func TestCleanReservationWinsWhileRetainedResumeIsValidating(t *testing.T) {
 	})
 }
 
+func TestForgetProtectsLeasedRetainedWorktreeAndDiscardsArchivedHistory(t *testing.T) {
+	t.Parallel()
+	requireDaemonIntegration(t)
+	f := retainedResumeFixture(t)
+	repo := filepath.Join(f.Root, "repo")
+	initGitRepo(t, repo)
+	old := leaseResumeFixture(t, f, repo)
+	archiveResumeFixture(t, f, old)
+	ctx := context.Background()
+	next, err := f.Manager.Resume(ctx, old.SessionID, "claude", os.Getpid(), false)
+	if err != nil || !next.Ready {
+		t.Fatalf("resume retained lease: %+v, %v", next, err)
+	}
+	if _, err := f.Manager.Forget(ctx, repo, true); !errors.Is(err, state.ErrWorkspaceInUse) {
+		t.Fatalf("forget with an active retained lease: %v", err)
+	}
+	if refs := gitOutput(t, repo, "for-each-ref", "refs/wx/recovery"); refs == "" {
+		t.Fatal("forget removed the parent recovery refs while the slot was leased")
+	}
+	archiveResumeFixture(t, f, next)
+	waitUntil(t, 10*time.Second, func() bool {
+		blockers, err := f.Store.WorkspaceForgetBlockers(ctx, repo)
+		return err == nil && blockers.ActiveJobs == 0
+	})
+	result, err := f.Manager.Forget(ctx, repo, true)
+	if err != nil || result.DiscardedSessions != 2 || result.ReclaimedSlots != 1 {
+		t.Fatalf("forget with only retained history: %+v, %v", result, err)
+	}
+	if refs := gitOutput(t, repo, "for-each-ref", "refs/wx/recovery"); refs != "" {
+		t.Fatalf("recovery refs remained after forget: %s", refs)
+	}
+}
+
 func retainedResumeFixture(t *testing.T) *managerFixture {
 	t.Helper()
 	return runningManagerFixture(t, func(s *managerFixtureSetup) {

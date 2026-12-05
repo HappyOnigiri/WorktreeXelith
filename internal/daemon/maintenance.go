@@ -319,6 +319,11 @@ func (m *Manager) Forget(ctx context.Context, path string, discardRecovery bool)
 		// 登録を読めない場合は実体に触れず、同じ理由で失敗する ForgetWorkspace の検査へ委ねる。
 		return result, m.store.ForgetWorkspace(ctx, string(canonical))
 	}
+	ctx, unlock, err := m.lockWorkspaceRecovery(ctx, string(w.ID))
+	if err != nil {
+		return result, err
+	}
+	defer unlock()
 	blockers, err := m.store.WorkspaceForgetBlockers(ctx, string(canonical))
 	if err != nil {
 		return result, err
@@ -416,20 +421,29 @@ func (m *Manager) discardWorkspaceRecovery(ctx context.Context, workspaceID stri
 		if err != nil {
 			return err
 		}
+		submodules := make(map[string][]state.SubmoduleSnapshot, len(snapshots))
 		for _, snapshot := range snapshots {
-			m.deleteForgottenSnapshotRefs(ctx, &archiveManager, snapshot)
+			entries, err := m.store.SubmoduleSnapshots(ctx, session.ID, snapshot.RepositoryID)
+			if err != nil {
+				m.log.Warn("forget could not read the submodule snapshots of a discarded snapshot", "session_id", session.ID, "repository_id", snapshot.RepositoryID, "error", err)
+			}
+			submodules[snapshot.RepositoryID] = entries
+		}
+		rootSnapshot, found, err := m.store.WorkspaceSnapshot(ctx, session.ID)
+		if err != nil {
+			m.log.Warn("forget could not read a workspace snapshot record", "session_id", session.ID, "error", err)
+		}
+		// ref を消す前に復元資産の記録を閉じる。消している途中の ref を reconcile が欠損と判定すると隔離される。
+		if err := m.store.DiscardSessionRecovery(ctx, session.ID); err != nil {
+			return fmt.Errorf("discard recovery state of session %s: %w", session.ID, err)
+		}
+		for _, snapshot := range snapshots {
+			m.deleteForgottenSnapshotRefs(ctx, &archiveManager, snapshot, submodules[snapshot.RepositoryID])
 			result.DiscardedSnapshots++
 		}
-		if m.removeForgottenWorkspaceSnapshot(ctx, session.ID) {
+		if found {
+			m.removeForgottenWorkspaceSnapshot(rootSnapshot)
 			result.DiscardedWorkspaceSnapshots++
-		}
-		if session.State == "QUARANTINED" {
-			// 隔離した session は ARCHIVED を経ずに終端させる専用経路でしか行を消せない。
-			if err := m.store.DiscardQuarantinedRecovery(ctx, session.ID); err != nil {
-				return fmt.Errorf("discard quarantined recovery state of session %s: %w", session.ID, err)
-			}
-		} else if err := m.store.ExpireSessionSnapshots(ctx, session.ID); err != nil {
-			return fmt.Errorf("discard recovery state of session %s: %w", session.ID, err)
 		}
 		result.DiscardedSessions++
 	}
@@ -437,15 +451,10 @@ func (m *Manager) discardWorkspaceRecovery(ctx context.Context, workspaceID stri
 }
 
 // deleteForgottenSnapshotRefs はソースリポジトリ側の recovery ref を消す。失敗しても解除は続ける。
-func (m *Manager) deleteForgottenSnapshotRefs(ctx context.Context, archiveManager *archive.Manager, snapshot state.Snapshot) {
+func (m *Manager) deleteForgottenSnapshotRefs(ctx context.Context, archiveManager *archive.Manager, snapshot state.Snapshot, submodules []state.SubmoduleSnapshot) {
 	repo, err := m.store.Repository(ctx, snapshot.RepositoryID)
 	if err != nil {
 		m.log.Warn("forget could not read the repository of a discarded snapshot", "session_id", snapshot.SessionID, "repository_id", snapshot.RepositoryID, "error", err)
-		return
-	}
-	submodules, submodulesErr := m.store.SubmoduleSnapshots(ctx, snapshot.SessionID, snapshot.RepositoryID)
-	if submodulesErr != nil {
-		m.log.Warn("forget could not read the submodule snapshots of a discarded snapshot", "session_id", snapshot.SessionID, "repository_id", snapshot.RepositoryID, "error", submodulesErr)
 		return
 	}
 	if err := archiveManager.DeleteSnapshotRefs(ctx, repo, snapshot, submodules); err != nil {
@@ -453,29 +462,20 @@ func (m *Manager) deleteForgottenSnapshotRefs(ctx context.Context, archiveManage
 	}
 }
 
-// removeForgottenWorkspaceSnapshot は保存済みの workspace snapshot を消し、対象があったかを返す。
-func (m *Manager) removeForgottenWorkspaceSnapshot(ctx context.Context, sessionID string) bool {
-	snapshot, found, err := m.store.WorkspaceSnapshot(ctx, sessionID)
-	if err != nil {
-		m.log.Warn("forget could not read a workspace snapshot record", "session_id", sessionID, "error", err)
-		return false
-	}
-	if !found {
-		return false
-	}
+// removeForgottenWorkspaceSnapshot は破棄済みの workspace snapshot の保存ファイルを消す。
+func (m *Manager) removeForgottenWorkspaceSnapshot(snapshot state.WorkspaceSnapshot) {
 	owner := strings.TrimSuffix(snapshot.ArchivePath, string(filepath.Separator)+snapshot.RelPath)
 	ownerHandle, err := os.OpenRoot(owner)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			m.log.Warn("forget left a workspace snapshot behind", "session_id", sessionID, "path", snapshot.ArchivePath, "error", err)
+			m.log.Warn("forget left a workspace snapshot behind", "session_id", snapshot.SessionID, "path", snapshot.ArchivePath, "error", err)
 		}
-		return true
+		return
 	}
 	defer func() { _ = ownerHandle.Close() }()
 	if err := removeRegisteredSnapshot(ownerHandle, snapshot.RelPath); err != nil {
-		m.log.Warn("forget left a workspace snapshot behind", "session_id", sessionID, "path", snapshot.ArchivePath, "error", err)
+		m.log.Warn("forget left a workspace snapshot behind", "session_id", snapshot.SessionID, "path", snapshot.ArchivePath, "error", err)
 	}
-	return true
 }
 
 // forgetRoot は forget 対象にする登録済み root path を決める。

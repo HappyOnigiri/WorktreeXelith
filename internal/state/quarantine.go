@@ -126,7 +126,13 @@ func (s *Store) QuarantineMissingRecoveryRef(ctx context.Context, ref string) er
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT session_id FROM snapshots WHERE head_recovery_ref=? OR worktree_recovery_ref=? OR index_recovery_ref=? OR git_state_recovery_ref=? OR conflict_recovery_ref=?`, ref, ref, ref, ref, ref)
+	// 再貸出後に期限を迎えた親の ref は、GC が DB 行より先に消す。欠損として隔離するとその行を回収できなくなる。
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT sn.session_id FROM snapshots sn JOIN sessions se ON se.id=sn.session_id
+ WHERE (sn.head_recovery_ref=? OR sn.worktree_recovery_ref=? OR sn.index_recovery_ref=? OR sn.git_state_recovery_ref=? OR sn.conflict_recovery_ref=?)
+ AND NOT (sn.expires_at<=?
+   AND EXISTS (SELECT 1 FROM sessions newer WHERE newer.parent_session_id=se.id AND newer.slot_id=se.slot_id)
+   AND NOT EXISTS (SELECT 1 FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=se.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING')))`,
+		ref, ref, ref, ref, ref, now())
 	if err != nil {
 		return err
 	}
@@ -145,10 +151,11 @@ func (s *Store) QuarantineMissingRecoveryRef(ctx context.Context, ref string) er
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET status='QUARANTINED' WHERE head_recovery_ref=? OR worktree_recovery_ref=? OR index_recovery_ref=? OR git_state_recovery_ref=? OR conflict_recovery_ref=?`, ref, ref, ref, ref, ref); err != nil {
-		return err
-	}
 	for _, sessionID := range sessions {
+		if _, err := tx.ExecContext(ctx, `UPDATE snapshots SET status='QUARANTINED' WHERE session_id=?
+ AND (head_recovery_ref=? OR worktree_recovery_ref=? OR index_recovery_ref=? OR git_state_recovery_ref=? OR conflict_recovery_ref=?)`, sessionID, ref, ref, ref, ref, ref); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET state='QUARANTINED' WHERE id=? AND state<>'EXPIRED'`, sessionID); err != nil {
 			return err
 		}
@@ -201,6 +208,15 @@ func (s *Store) QuarantinedRecoverySessions(ctx context.Context, root string) ([
 // 記録された recovery ref がソースリポジトリに無いためこの snapshot からは復元できず、ここで失う復元手段は無い。
 // slot は QUARANTINED のまま owner だけ外し、worktree の削除は呼び出し側の回収経路に委ねる。
 func (s *Store) DiscardQuarantinedRecovery(ctx context.Context, sessionID string) error {
+	return s.discardSessionRecovery(ctx, sessionID, "quarantined recovery state discarded", []string{"QUARANTINED"})
+}
+
+// DiscardSessionRecovery は forget が明示的に破棄する復元資産を終端する。
+func (s *Store) DiscardSessionRecovery(ctx context.Context, sessionID string) error {
+	return s.discardSessionRecovery(ctx, sessionID, "recovery state discarded by forget", []string{"ARCHIVED", "EXPIRED", "QUARANTINED"})
+}
+
+func (s *Store) discardSessionRecovery(ctx context.Context, sessionID, reason string, states []string) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -208,11 +224,11 @@ func (s *Store) DiscardQuarantinedRecovery(ctx context.Context, sessionID string
 		return err
 	}
 	defer tx.Rollback()
-	var activeRestore int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sessions child JOIN jobs j ON j.session_id=child.id WHERE child.parent_session_id=? AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING')`, sessionID).Scan(&activeRestore); err != nil {
+	var activeRestore bool
+	if err := tx.QueryRowContext(ctx, activeRestoreForSnapshot, sessionID).Scan(&activeRestore); err != nil {
 		return err
 	}
-	if activeRestore != 0 {
+	if activeRestore {
 		return errors.New("quarantined recovery state has an active restore job")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE session_id=?`, sessionID); err != nil {
@@ -222,18 +238,19 @@ func (s *Store) DiscardQuarantinedRecovery(ctx context.Context, sessionID string
 		return err
 	}
 	t := now()
-	res, err := tx.ExecContext(ctx, `UPDATE sessions SET state='EXPIRED',pending_agent_session_id=NULL,released_at=COALESCE(released_at,?),archived_at=COALESCE(archived_at,?),expires_at=? WHERE id=? AND state='QUARANTINED'`, t, t, t, sessionID)
+	args := append([]any{t, t, t, sessionID}, stringsToAny(states)...)
+	res, err := tx.ExecContext(ctx, `UPDATE sessions SET state='EXPIRED',pending_agent_session_id=NULL,released_at=COALESCE(released_at,?),archived_at=COALESCE(archived_at,?),expires_at=? WHERE id=? AND state IN (`+placeholders(len(states))+`)`, args...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return errors.New("session is not quarantined recovery state")
+		return errors.New("session cannot discard recovery from its current state")
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE slots SET owner_session_id=NULL,updated_at=? WHERE id=(SELECT slot_id FROM sessions WHERE id=?) AND owner_session_id=? AND state='QUARANTINED'`, t, sessionID, sessionID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO events(time,level,kind,workspace_id,slot_id,session_id,message) SELECT ?,'warn','session_expired',workspace_id,slot_id,id,? FROM sessions WHERE id=?`,
-		t, "quarantined recovery state discarded", sessionID); err != nil {
+		t, reason, sessionID); err != nil {
 		return err
 	}
 	return tx.Commit()
