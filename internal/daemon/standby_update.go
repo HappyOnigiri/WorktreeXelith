@@ -141,20 +141,44 @@ func (m *Manager) planStandbyUpdate(ctx context.Context, w discovery.Workspace, 
 	cfg := m.Config()
 	preparer := m.newPreparer(cfg, slot)
 	preparer.Phases = &workspace.PhaseTimings{}
-	plan := standbyUpdatePlan{repositories: repositories}
-	for _, requested := range resolved {
-		stored, ok := storedByID[string(requested.Repository.ID)]
+	started := time.Now()
+	// cache の書き込みは先に済ませ、各 worker は自分の repository の入力だけを更新する。
+	type candidate struct {
+		stored   state.SlotRepository
+		inputs   *standbyUpdateInputs
+		previous []state.Placement
+		err      error
+	}
+	candidates := make([]candidate, len(resolved))
+	for i, requested := range resolved {
+		id := string(requested.Repository.ID)
+		stored, ok := storedByID[id]
 		if !ok {
 			return standbyUpdatePlan{}, fmt.Errorf("%w: workspace repository set changed", workspace.ErrUpdateIneligible)
 		}
-		inputs, err := m.standbyUpdateInputs(ctx, cache, cfg, preparer, slot.Generation, requested, stored)
-		if err != nil {
-			return standbyUpdatePlan{}, err
+		delete(storedByID, id)
+		key := standbyUpdateInputKey{generation: slot.Generation, repositoryID: id, oid: requested.OID}
+		if cache[key] == nil {
+			cache[key] = &standbyUpdateInputs{}
 		}
-		oldRepositoryPlacements := placementsFor(previous, stored.RepositoryID)
-		if err := preparer.ValidateUpdateCandidate(ctx, requested.Repository, stored.WorktreePath, stored.BaseOID, inputs.tree, oldRepositoryPlacements, inputs.planned); err != nil {
-			return standbyUpdatePlan{}, err
+		candidates[i] = candidate{stored: stored, inputs: cache[key], previous: placementsFor(previous, id)}
+	}
+	parallelReadyChecks(len(resolved), func(i int) {
+		c := &candidates[i]
+		requested := resolved[i]
+		c.err = m.fillStandbyUpdateInputs(ctx, c.inputs, cfg, preparer, slot.Generation, requested, c.stored)
+		if c.err == nil {
+			c.err = preparer.ValidateUpdateCandidate(ctx, requested.Repository, c.stored.WorktreePath, c.stored.BaseOID, c.inputs.tree, c.previous, c.inputs.planned)
 		}
+	})
+	// 最初の不一致とエラーの優先順位を検査の完了順に依存させない。
+	plan := standbyUpdatePlan{repositories: repositories}
+	for i, requested := range resolved {
+		c := candidates[i]
+		if c.err != nil {
+			return standbyUpdatePlan{}, c.err
+		}
+		stored, inputs, oldRepositoryPlacements := c.stored, c.inputs, c.previous
 		if plan.mismatch.reason == "" {
 			plan.mismatch = updateMismatch(stored, requested, inputs.fingerprint, oldRepositoryPlacements, inputs.planned)
 		}
@@ -181,37 +205,36 @@ func (m *Manager) planStandbyUpdate(ctx context.Context, w discovery.Workspace, 
 		}
 		plan.desired = append(plan.desired, planned...)
 	}
+	// 各区間は並列検査の合計なので、予約前の実時間も別に残す。
+	preparer.Phases.Observe("total", started)
 	plan.timings = preparer.Phases.Phases()
 	return plan, nil
 }
 
-// standbyUpdateInputs は候補に依存しない計算を cache から返し、無ければ計算して積む。
+// fillStandbyUpdateInputs は候補間で共有できる入力のうち未計算のものを埋める。
 // 互換 fingerprint が合わない候補では、fingerprint と配置を計算せずに不適格を返す。
-func (m *Manager) standbyUpdateInputs(ctx context.Context, cache standbyUpdateInputCache, cfg config.Config, preparer *workspace.Preparer, generation int, requested pool.Resolved, stored state.SlotRepository) (*standbyUpdateInputs, error) {
-	key := standbyUpdateInputKey{generation: generation, repositoryID: string(requested.Repository.ID), oid: requested.OID}
-	inputs := cache[key]
-	if inputs == nil {
+func (m *Manager) fillStandbyUpdateInputs(ctx context.Context, inputs *standbyUpdateInputs, cfg config.Config, preparer *workspace.Preparer, generation int, requested pool.Resolved, stored state.SlotRepository) error {
+	if inputs.compatibility == "" {
 		start := time.Now()
 		sparse, err := workspace.ReadSparseCheckout(ctx, m.git, requested.Repository)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		compatibility, err := workspace.UpdateCompatibilityFingerprintWithSparse(generation, requested.Repository, cfg, sparse)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		preparer.Phases.Observe("compatibility", start)
-		inputs = &standbyUpdateInputs{compatibility: compatibility, sparse: sparse}
-		cache[key] = inputs
+		inputs.compatibility, inputs.sparse = compatibility, sparse
 	}
 	if inputs.compatibility != stored.CompatibilityFingerprint {
-		return nil, fmt.Errorf("%w: standby preparation conditions changed", workspace.ErrUpdateIneligible)
+		return fmt.Errorf("%w: standby preparation conditions changed", workspace.ErrUpdateIneligible)
 	}
 	if inputs.fingerprint == "" {
 		start := time.Now()
 		fingerprint, err := workspace.FingerprintWithSparse(generation, requested.OID, requested.Repository, cfg, inputs.sparse)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		preparer.Phases.Observe("fingerprint", start)
 		inputs.fingerprint = fingerprint
@@ -220,16 +243,16 @@ func (m *Manager) standbyUpdateInputs(ctx context.Context, cache standbyUpdateIn
 		start := time.Now()
 		tree, err := preparer.ListTreeLeaves(ctx, requested.Repository, requested.OID)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		planned, err := preparer.RepositoryPlacementsInTree(ctx, requested.Repository, tree)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		preparer.Phases.Observe("placements", start)
 		inputs.tree, inputs.planned, inputs.placed = tree, planned, true
 	}
-	return inputs, nil
+	return nil
 }
 
 func (m *Manager) leaseUpdatingStandby(ctx context.Context, w discovery.Workspace, slot state.Slot, resolved []pool.Resolved, agent string, pid int, attrs leaseAttrs, cache standbyUpdateInputCache) (Lease, bool, error) {
