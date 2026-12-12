@@ -229,3 +229,39 @@ func TestPullRequestLeaseForwardsCallerSSHEnvironment(t *testing.T) {
 		t.Fatal("RPC accepted repository environment override")
 	}
 }
+
+func TestPullRequestUpdatesOnlySelectedHeadInMultiRepositoryStandby(t *testing.T) {
+	t.Parallel()
+	f := newReuseStandbyFixtureWith(t, func(t *testing.T, root string) {
+		for _, name := range []string{"app", "server", "web"} {
+			initGitRepo(t, filepath.Join(root, name))
+		}
+	})
+	ready := f.readyStandby(t)
+	server := filepath.Join(f.repository, "server")
+	localPullRequestOrigin(t, server)
+	gitRun(t, server, "commit", "--allow-empty", "-m", "advance PR")
+	want := gitOutput(t, server, "rev-parse", "HEAD")
+	gitRun(t, server, "push", "origin", "HEAD:refs/pull/7/head")
+	gitRun(t, server, "reset", "--soft", "HEAD~1")
+	lease, err := f.manager.ResolveAndLease(t.Context(), f.repository, nil, "codex", os.Getpid(), leaseAttrs{PullRequests: []string{"server=7"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.SessionID != ready.ID || lease.Route != RouteUpdate {
+		t.Fatalf("lease=%+v", lease)
+	}
+	f.runPendingJobsOfKind(t, "UPDATE")
+	if err := f.manager.WaitReady(t.Context(), lease.SessionID, lease.Token); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"app", "server", "web"} {
+		expected := gitOutput(t, filepath.Join(f.repository, name), "rev-parse", "HEAD")
+		if name == "server" {
+			expected = want
+		}
+		if got := gitOutput(t, filepath.Join(lease.Path, name), "rev-parse", "HEAD"); got != expected {
+			t.Fatalf("%s HEAD=%s want %s", name, got, expected)
+		}
+	}
+}

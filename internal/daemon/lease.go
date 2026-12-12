@@ -25,6 +25,20 @@ import (
 // 同時プロセス数が repository 数のまま膨らまないよう上限を置く。
 const readyValidateMaxWorkers = 10
 
+// 検査結果は呼び出し側で repository 順に集め、全件の終了まで root を保持する。
+func parallelReadyChecks(count int, check func(int)) {
+	var wait sync.WaitGroup
+	gate := make(chan struct{}, min(runtime.NumCPU(), readyValidateMaxWorkers))
+	for i := range count {
+		gate <- struct{}{}
+		wait.Go(func() {
+			defer func() { <-gate }()
+			check(i)
+		})
+	}
+	wait.Wait()
+}
+
 // 貸出がどの経路で応答したかを表す Lease.Route の値。client は待機中の表示に使う。
 const (
 	// RouteReady は準備を待たずに貸出せた完全一致 READY である。
@@ -389,19 +403,10 @@ func (m *Manager) readyRepositoriesMatch(ctx context.Context, s state.Slot, reso
 	}
 	preparer := m.newPreparer(m.Config(), s)
 	results := make([]readyRepositoryResult, len(resolved))
-	var wait sync.WaitGroup
-	gate := make(chan struct{}, min(runtime.NumCPU(), readyValidateMaxWorkers))
-	for i := range resolved {
-		gate <- struct{}{}
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			defer func() { <-gate }()
-			matched, err := m.readyRepositoryMatches(ctx, s, preparer, resolved[i], stored[i], root, owner)
-			results[i] = readyRepositoryResult{matched: matched, err: err}
-		}()
-	}
-	wait.Wait()
+	parallelReadyChecks(len(resolved), func(i int) {
+		matched, err := m.readyRepositoryMatches(ctx, s, preparer, resolved[i], stored[i], root, owner)
+		results[i] = readyRepositoryResult{matched: matched, err: err}
+	})
 	// index 昇順で最初の非 OK を採り、直列版がその repository で返していた判定に揃える。
 	// 到着順に採ると、同じ破損に対して貸出のたびに違うエラーが返り、daemon log と client の再現性が失われる。
 	for _, result := range results {

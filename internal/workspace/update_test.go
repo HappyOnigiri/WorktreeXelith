@@ -618,6 +618,9 @@ func TestUpdateWithoutRewrittenTrackedPathsSkipsCOWReplacement(t *testing.T) {
 		t.Fatalf("materialized=%v", materialized)
 	}
 	counts := updatePhaseCounts(p.Phases)
+	if counts["update-checkout"] != 0 || counts["update-submodule"] != 0 || counts["update-validate"] == 0 {
+		t.Fatalf("same-OID update phases: %v", counts)
+	}
 	if cowAvailable() && counts["cow.entries"] == 0 {
 		t.Fatal("compaction never ran, so the zero replacement counts prove nothing")
 	}

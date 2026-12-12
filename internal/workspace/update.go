@@ -89,22 +89,25 @@ func (p *Preparer) UpdateCheckoutLocked(ctx context.Context, repo discovery.Repo
 	// 予約後にローカル module や子が変わり得るため、同期の対象と可否は最初の書込みの直前に決め直す。
 	// 方針が無効な回と`.gitmodules`の無い要求OIDでは、gitlinkの変化を予約前の検査で弾いているので、差分を読み直さない。
 	var syncs []gitlinkSync
-	if err := p.timePhase(ctx, "update-submodule", func() error {
-		enabled, err := p.submodulesEnabled(repo)
-		if err != nil || !enabled {
+	// 同一OIDではdetached HEADとtracked cleanを検証済みなので、配置だけを同期する。
+	if oldOID != newOID {
+		if err := p.timePhase(ctx, "update-submodule", func() error {
+			enabled, err := p.submodulesEnabled(repo)
+			if err != nil || !enabled {
+				return err
+			}
+			if !gitProbe(p.Git.Run(gitx.WithExpectedExitCodes(ctx, 1), string(repo.MainPath), "rev-parse", "--verify", "--quiet", newOID+":.gitmodules")) {
+				return nil
+			}
+			diff, err := p.readUpdateTreeDiff(ctx, repo, oldOID, newOID)
+			if err != nil {
+				return err
+			}
+			syncs, err = p.planSubmoduleSync(ctx, repo, target, identity, newOID, destination, diff.gitlinkChanges)
 			return err
+		}); err != nil {
+			return StandbyUpdateStage{}, err
 		}
-		if !gitProbe(p.Git.Run(gitx.WithExpectedExitCodes(ctx, 1), string(repo.MainPath), "rev-parse", "--verify", "--quiet", newOID+":.gitmodules")) {
-			return nil
-		}
-		diff, err := p.readUpdateTreeDiff(ctx, repo, oldOID, newOID)
-		if err != nil {
-			return err
-		}
-		syncs, err = p.planSubmoduleSync(ctx, repo, target, identity, newOID, destination, diff.gitlinkChanges)
-		return err
-	}); err != nil {
-		return StandbyUpdateStage{}, err
 	}
 	if err := p.timePhase(ctx, "update-place", func() error {
 		if err := validateRecordedPlacements(destination, previous); err != nil {
@@ -114,10 +117,12 @@ func (p *Preparer) UpdateCheckoutLocked(ctx context.Context, repo discovery.Repo
 	}); err != nil {
 		return StandbyUpdateStage{}, err
 	}
-	if err := p.timePhase(ctx, "update-checkout", func() error {
-		return p.checkoutUpdate(ctx, repo, target, identity, oldOID, newOID, destination, syncs)
-	}); err != nil {
-		return StandbyUpdateStage{}, err
+	if oldOID != newOID {
+		if err := p.timePhase(ctx, "update-checkout", func() error {
+			return p.checkoutUpdate(ctx, repo, target, identity, oldOID, newOID, destination, syncs)
+		}); err != nil {
+			return StandbyUpdateStage{}, err
+		}
 	}
 	retainedPrevious := unchangedPlacements(previous, desired)
 	if err := p.timePhase(ctx, "update-place", func() error {
@@ -231,23 +236,21 @@ func unchangedPlacements(previous, desired []state.Placement) []state.Placement 
 
 // filterUpdateLinks は更新先OIDのignore規則を適用し、配置履歴へ残すlinkを確定する。
 func (p *Preparer) filterUpdateLinks(ctx context.Context, root *os.Root, desired []state.Placement) ([]state.Placement, error) {
-	directory, err := root.Open(".")
+	var paths []string
+	for _, placement := range desired {
+		if placement.Kind == "link" {
+			paths = append(paths, placement.RelativePath)
+		}
+	}
+	ignored, err := ignoredPaths(ctx, p.Git, root, paths)
 	if err != nil {
 		return nil, err
 	}
-	defer directory.Close()
 	out := make([]state.Placement, 0, len(desired))
 	for _, placement := range desired {
-		if placement.Kind == "link" {
-			ignored, err := checkIgnoredAt(ctx, p.Git, directory, placement.RelativePath)
-			if err != nil {
-				return nil, err
-			}
-			if !ignored {
-				continue
-			}
+		if placement.Kind != "link" || ignored[placement.RelativePath] {
+			out = append(out, placement)
 		}
-		out = append(out, placement)
 	}
 	return out, nil
 }

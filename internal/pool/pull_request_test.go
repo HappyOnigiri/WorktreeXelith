@@ -206,7 +206,10 @@ func TestPullRequestRemoteSelection(t *testing.T) {
 		{name: "URL origin tie break", spec: "https://github.com/owner/a/pull/7", want: "origin", repos: []discovery.Repository{a}, remotes: map[string][]pullRequestRemote{"a": {github, {name: "origin", repository: "owner/a"}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			target, err := resolvePullRequestTarget(discovery.Workspace{Repositories: test.repos}, test.remotes, test.spec)
+			lookup := func(repo discovery.Repository) ([]pullRequestRemote, error) {
+				return test.remotes[string(repo.ID)], nil
+			}
+			target, err := resolvePullRequestTarget(discovery.Workspace{Repositories: test.repos}, lookup, test.spec)
 			if test.want == "" {
 				if err == nil {
 					t.Fatal("ambiguous target accepted")
@@ -320,5 +323,18 @@ exec "$WX_TEST_REAL_GIT" "$@"
 	stop()
 	if _, err := ResolvePullRequests(canceled, runner, w, nil, nil, []string{"7"}, nil); err == nil {
 		t.Fatal("canceled request succeeded")
+	}
+}
+
+func TestGitHubRemotesUseFirstFetchURL(t *testing.T) {
+	repo := pullRequestRepo(t, t.TempDir(), "a")
+	path := string(repo.MainPath)
+	git(t, path, "config", "remote.origin.url", "https://example.org/owner/a")
+	git(t, path, "config", "--add", "remote.origin.url", "https://github.com/owner/a")
+	git(t, path, "config", "remote.team.one.url", "git@github.com:Owner/B.git")
+	git(t, path, "config", "--add", "remote.team.one.url", "https://github.com/owner/c")
+	got, err := githubRemotes(t.Context(), &gitx.Runner{}, repo)
+	if err != nil || len(got) != 1 || got[0] != (pullRequestRemote{name: "team.one", repository: "owner/b"}) {
+		t.Fatalf("remotes=%+v err=%v", got, err)
 	}
 }
