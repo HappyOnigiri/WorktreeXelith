@@ -25,7 +25,7 @@ type SetupOnboarding struct {
 func (m *Manager) ResolveSetupOnboarding(ctx context.Context, cwd string) (SetupOnboarding, error) {
 	cfg := m.Config()
 	discoverer := discovery.Discoverer{Git: m.git, Config: cfg}
-	w, err := discoverer.Resolve(ctx, cwd)
+	w, err := discoverer.ResolveLayout(ctx, cwd)
 	if err != nil {
 		return SetupOnboarding{}, err
 	}

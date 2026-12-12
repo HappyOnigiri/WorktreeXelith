@@ -105,7 +105,7 @@ func resolveBranches(ctx context.Context, git *gitx.Runner, w discovery.Workspac
 	}
 	// fetch は起点を何も指定しない解決にだけ許す。
 	fetchDefault = fetchDefault && len(specs) == 0 && len(commitSpecs) == 0
-	globalMatches := map[string]bool{}
+
 	// global の解決結果は下の repository ごとの解決で使い回し、同じ ref を2回引かない。
 	globalOIDs := map[string]string{}
 	if global != "" {
@@ -119,15 +119,16 @@ func resolveBranches(ctx context.Context, git *gitx.Runner, w discovery.Workspac
 				continue
 			}
 			applicable = append(applicable, repo)
-			oid, ok, err := gitx.ResolveRef(ctx, git, string(repo.MainPath), global)
-			if err != nil {
-				return nil, err
+		}
+		oids := make([]string, len(applicable))
+		errs := make([]error, len(applicable))
+		gitx.ParallelChecks(len(applicable), func(i int) { oids[i], _, errs[i] = gitx.ResolveRef(ctx, git, string(applicable[i].MainPath), global) })
+		for i, repo := range applicable {
+			if errs[i] != nil {
+				return nil, errs[i]
 			}
-			globalMatches[string(repo.ID)] = ok
-			if ok {
-				globalOIDs[string(repo.ID)] = oid
-			}
-			if ok {
+			if oids[i] != "" {
+				globalOIDs[string(repo.ID)] = oids[i]
 				matched++
 			}
 		}
@@ -146,61 +147,58 @@ func resolveBranches(ctx context.Context, git *gitx.Runner, w discovery.Workspac
 			return nil, fmt.Errorf("branch %q does not exist in any repository (%s); refusing to use default branches", global, strings.Join(paths, ", "))
 		}
 	}
-	out := make([]Resolved, 0, len(w.Repositories))
-	for _, repo := range w.Repositories {
+	resolve := func(repo discovery.Repository) (Resolved, error) {
 		if oid, ok := commits[string(repo.ID)]; ok {
-			out = append(out, Resolved{Repository: repo, RequestedRef: oid, OID: oid})
-			continue
+			return Resolved{Repository: repo, RequestedRef: oid, OID: oid}, nil
+		}
+		if oid, matched := globalOIDs[string(repo.ID)]; matched {
+			return Resolved{Repository: repo, RequestedRef: global, OID: oid}, nil
 		}
 		branch := repo.DefaultBranch
-		if global != "" {
-			if globalMatches[string(repo.ID)] {
-				branch = global
-			}
-		}
 		if q, ok := qualified[string(repo.ID)]; ok {
 			branch = q
 		}
 		if branch == "" {
-			return nil, &UnresolvedDefaultBranchError{RepositoryRelativePath: repo.RelativePath}
+			return Resolved{}, &UnresolvedDefaultBranchError{RepositoryRelativePath: repo.RelativePath}
 		}
 		var (
 			oid string
 			ok  bool
 			err error
 		)
-		if cached, found := globalOIDs[string(repo.ID)]; found && branch == global {
-			oid, ok = cached, true
-		} else if fetchDefault {
+		if fetchDefault {
 			oid, ok, err = resolveFetchedDefaultBranch(ctx, git, repo, branch, warn)
 		} else {
 			oid, ok, err = gitx.ResolveRef(ctx, git, string(repo.MainPath), branch)
 		}
 		if err != nil {
-			return nil, err
+			return Resolved{}, err
 		}
 		if !ok {
-			if fetchDefault {
-				// fetch 経路で local ref も失われている場合、古い remote-tracking
-				// ref を採用すると fetch 失敗の一部更新を隠してしまう。
-				return nil, &MissingDefaultBranchError{Branch: branch, RepositoryRelativePath: repo.RelativePath}
+			if _, specified := qualified[string(repo.ID)]; specified {
+				return Resolved{}, fmt.Errorf("branch %q does not exist in repository %s", branch, repo.RelativePath)
 			}
-			if _, qualified := qualified[string(repo.ID)]; qualified {
-				return nil, fmt.Errorf("branch %q does not exist in repository %s", branch, repo.RelativePath)
-			}
-			if repo.DefaultBranch == "" {
-				return nil, &UnresolvedDefaultBranchError{RepositoryRelativePath: repo.RelativePath}
-			}
-			branch = repo.DefaultBranch
-			oid, ok, err = gitx.ResolveRef(ctx, git, string(repo.MainPath), branch)
+			return Resolved{}, &MissingDefaultBranchError{Branch: branch, RepositoryRelativePath: repo.RelativePath}
+		}
+		return Resolved{Repository: repo, RequestedRef: branch, OID: oid}, nil
+	}
+	out := make([]Resolved, len(w.Repositories))
+	// fetch は ref を書き換え、警告の通知先も共有する。読み取りだけの解決を並列にする。
+	if fetchDefault {
+		for i, repo := range w.Repositories {
+			out[i], err = resolve(repo)
 			if err != nil {
 				return nil, err
 			}
-			if !ok {
-				return nil, &MissingDefaultBranchError{Branch: branch, RepositoryRelativePath: repo.RelativePath}
+		}
+	} else {
+		errs := make([]error, len(out))
+		gitx.ParallelChecks(len(out), func(i int) { out[i], errs[i] = resolve(w.Repositories[i]) })
+		for _, e := range errs {
+			if e != nil {
+				return nil, e
 			}
 		}
-		out = append(out, Resolved{Repository: repo, RequestedRef: branch, OID: oid})
 	}
 	return out, nil
 }

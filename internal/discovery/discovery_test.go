@@ -364,7 +364,7 @@ printf '%s\n' "$WX_DISCOVERY_COMMON"
 	discoverer := Discoverer{Git: &gitx.Runner{Timeout: time.Second}, Config: config.Defaults()}
 
 	t.Setenv("WX_DISCOVERY_MODE", "worktree-fail")
-	if _, err := discoverer.repositoryWorkspace(context.Background(), main); err == nil {
+	if _, err := discoverer.repositoryWorkspace(context.Background(), main, ""); err == nil {
 		t.Fatal("repository workspace ignored worktree-list failure")
 	}
 	for _, test := range []struct {
@@ -754,5 +754,57 @@ func TestContainsRepositoryFollowsTheMultiWorkspaceWalkWithoutInspecting(t *test
 	}
 	if _, err := discoverer.ContainsRepository(context.Background(), filepath.Join(workspace, "missing")); err == nil {
 		t.Fatal("missing directory succeeded")
+	}
+}
+
+func TestResolveLayoutPreservesOrderAndLeavesBranchDiscoveryToLease(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, name := range []string{"z", "a", "m"} {
+		repo := filepath.Join(root, name)
+		initDiscoveryRepository(t, repo)
+		runDiscoveryGit(t, repo, "remote", "add", "origin", "https://example.com/team/"+name+".git")
+	}
+	d := Discoverer{Git: &gitx.Runner{}, Config: config.Defaults()}
+	layout, err := d.ResolveLayout(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := d.Resolve(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(layout.Repositories) != 3 || len(full.Repositories) != 3 {
+		t.Fatal("incomplete workspace")
+	}
+	for i, name := range []string{"a", "m", "z"} {
+		got, want := layout.Repositories[i], full.Repositories[i]
+		if want.DefaultBranch == "" {
+			t.Fatal("branch resolution disabled after layout discovery")
+		}
+		want.DefaultBranch = ""
+		if got != want || got.RemoteName != name || got.RelativePath != name {
+			t.Fatalf("layout=%+v want=%+v", got, want)
+		}
+	}
+}
+
+func TestResolveWorktreePathWithEmbeddedNewline(t *testing.T) {
+	t.Parallel()
+	name := "one\ntwo"
+	repo := filepath.Join(t.TempDir(), name)
+	initDiscoveryRepository(t, repo)
+	d := Discoverer{Git: &gitx.Runner{}, Config: config.Defaults()}
+	w, err := d.Resolve(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	main, err := d.MainWorktree(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := filepath.EvalSymlinks(repo)
+	if err != nil || main != expected || string(w.Root) != expected {
+		t.Fatalf("main=%q root=%q expected=%q err=%v", main, w.Root, expected, err)
 	}
 }

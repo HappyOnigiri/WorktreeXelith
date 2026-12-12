@@ -7,37 +7,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/discovery"
 	"github.com/HappyOnigiri/WorktreeX/internal/domain"
+	"github.com/HappyOnigiri/WorktreeX/internal/gitx"
 	"github.com/HappyOnigiri/WorktreeX/internal/pool"
 	"github.com/HappyOnigiri/WorktreeX/internal/state"
 	"github.com/HappyOnigiri/WorktreeX/internal/workspace"
 )
-
-// readyValidateMaxWorkers は READY 検証の並列度の上限である。
-// repository ごとに git を起動するため、discovery.max_entries が許す規模の workspace でも
-// 同時プロセス数が repository 数のまま膨らまないよう上限を置く。
-const readyValidateMaxWorkers = 10
-
-// 検査結果は呼び出し側で repository 順に集め、全件の終了まで root を保持する。
-func parallelReadyChecks(count int, check func(int)) {
-	var wait sync.WaitGroup
-	gate := make(chan struct{}, min(runtime.NumCPU(), readyValidateMaxWorkers))
-	for i := range count {
-		gate <- struct{}{}
-		wait.Go(func() {
-			defer func() { <-gate }()
-			check(i)
-		})
-	}
-	wait.Wait()
-}
 
 // 貸出がどの経路で応答したかを表す Lease.Route の値。client は待機中の表示に使う。
 const (
@@ -403,7 +383,7 @@ func (m *Manager) readyRepositoriesMatch(ctx context.Context, s state.Slot, reso
 	}
 	preparer := m.newPreparer(m.Config(), s)
 	results := make([]readyRepositoryResult, len(resolved))
-	parallelReadyChecks(len(resolved), func(i int) {
+	gitx.ParallelChecks(len(resolved), func(i int) {
 		matched, err := m.readyRepositoryMatches(ctx, s, preparer, resolved[i], stored[i], root, owner)
 		results[i] = readyRepositoryResult{matched: matched, err: err}
 	})

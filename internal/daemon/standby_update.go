@@ -11,6 +11,7 @@ import (
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/discovery"
 	"github.com/HappyOnigiri/WorktreeX/internal/domain"
+	"github.com/HappyOnigiri/WorktreeX/internal/gitx"
 	"github.com/HappyOnigiri/WorktreeX/internal/pool"
 	"github.com/HappyOnigiri/WorktreeX/internal/state"
 	"github.com/HappyOnigiri/WorktreeX/internal/workspace"
@@ -163,7 +164,7 @@ func (m *Manager) planStandbyUpdate(ctx context.Context, w discovery.Workspace, 
 		}
 		candidates[i] = candidate{stored: stored, inputs: cache[key], previous: placementsFor(previous, id)}
 	}
-	parallelReadyChecks(len(resolved), func(i int) {
+	gitx.ParallelChecks(len(resolved), func(i int) {
 		c := &candidates[i]
 		requested := resolved[i]
 		c.err = m.fillStandbyUpdateInputs(ctx, c.inputs, cfg, preparer, slot.Generation, requested, c.stored)
