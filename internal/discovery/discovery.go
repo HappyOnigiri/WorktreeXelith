@@ -157,7 +157,22 @@ func (d *Discoverer) inspectRepoForWorkspace(ctx context.Context, workspaceRoot,
 		if err != nil {
 			return err
 		}
+		scope := workspaceRoot
+		if scope == "" {
+			scope = string(mainPath)
+		}
+		override := d.Config.RepositoryFor(scope, relative, string(mainPath))
+		// main worktree の照合と設定の読み取りは同じロック内で行い、照合エラーを優先する。
+		var remote string
+		var branchErr error
+		branch := override.DefaultBranch
+		var wait sync.WaitGroup
+		wait.Go(func() { remote = d.remoteName(lockCtx, string(mainPath)) })
+		if branch == "" && !d.skipBranch {
+			wait.Go(func() { branch, branchErr = d.resolveDefaultBranch(lockCtx, string(mainPath)) })
+		}
 		commonRes, err := d.Git.Run(lockCtx, string(mainPath), "rev-parse", "--path-format=absolute", "--git-common-dir")
+		wait.Wait()
 		if err != nil {
 			return err
 		}
@@ -168,23 +183,8 @@ func (d *Discoverer) inspectRepoForWorkspace(ctx context.Context, workspaceRoot,
 		if registeredCommon != common {
 			return errors.New("Git common directory identity changed during discovery")
 		}
-		scope := workspaceRoot
-		if scope == "" {
-			scope = string(mainPath)
-		}
-		override := d.Config.RepositoryFor(scope, relative, string(mainPath))
-		var remote string
-		branch := override.DefaultBranch
-		if branch == "" && !d.skipBranch {
-			var wait sync.WaitGroup
-			wait.Go(func() { remote = d.remoteName(lockCtx, string(mainPath)) })
-			branch, err = d.resolveDefaultBranch(lockCtx, string(mainPath))
-			wait.Wait()
-			if err != nil {
-				return fmt.Errorf("resolve default branch for %s: %w", mainPath, err)
-			}
-		} else {
-			remote = d.remoteName(lockCtx, string(mainPath))
+		if branchErr != nil {
+			return fmt.Errorf("resolve default branch for %s: %w", mainPath, branchErr)
 		}
 		repository = Repository{ID: domain.RepositoryID(domain.StableID(string(common))), MainPath: mainPath, CommonDir: common, RelativePath: filepath.Clean(relative), RemoteName: remote, DefaultBranch: branch}
 		return nil

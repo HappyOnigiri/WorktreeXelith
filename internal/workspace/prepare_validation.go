@@ -123,10 +123,13 @@ func (p *Preparer) validateExistingWorktreeOwned(ctx context.Context, repo disco
 	// 管理情報を書き換える。検証だけを lock 外で行うと、list が worktrees/*/locked
 	// を読む途中で entry の更新を跨ぎ、存在しない locked を読んで所有権不明にする。
 	return p.Git.WithCommonDirLock(ctx, string(repo.CommonDir), func(lockCtx context.Context) error {
-		if err := p.validateGitIdentity(lockCtx, targetRoot, repo, oid); err != nil {
-			return err
-		}
-		if err := ValidateRegisteredWorktreeAt(lockCtx, p.Git, string(repo.MainPath), owner, root, relativeTarget, targetIdentity, slotID, slotID != ""); err != nil {
+		// HEAD と登録情報は同じロック内で独立に読める。SQLite との照合は両方が揃ってから行う。
+		if err := runChecksInOrder(lockCtx, []func(context.Context) error{
+			func(ctx context.Context) error { return p.validateGitIdentity(ctx, targetRoot, repo, oid) },
+			func(ctx context.Context) error {
+				return ValidateRegisteredWorktreeAt(ctx, p.Git, string(repo.MainPath), owner, root, relativeTarget, targetIdentity, slotID, slotID != "")
+			},
+		}); err != nil {
 			return err
 		}
 		if slotID == "" {
@@ -195,11 +198,17 @@ func (p *Preparer) validateGitIdentity(ctx context.Context, targetRoot *os.File,
 	return nil
 }
 
-// ValidateReady は、保存済み READY worktree を安全に lease できる physical および Git-administrative invariant を検証する。
-// marker から slot を特定してから、marker・HEAD・slot の lock reason 付き登録・READY の記録を1回ずつ証明する。
-// 記録済み identity は空を許さない。READY まで進んだ slot は identity を記録済みで、空の record は所有権を証明しない。
-// commentlint:allow-long -- 証明の範囲と identity を必須にする理由を保守時に確認できるようにする
+// ValidateReady は READY の所有権を確認してから、index を更新し得る git status を実行する。
 func (p *Preparer) ValidateReady(ctx context.Context, repo discovery.Repository, target, oid string) error {
+	if err := p.ValidateReadyOwnership(ctx, repo, target, oid); err != nil {
+		return err
+	}
+	return p.ValidateTrackedClean(ctx, target)
+}
+
+// ValidateReadyOwnership は READY の marker・HEAD・lock reason 付き登録・記録済み identity を照合する。
+// 貸出にはこの検査の後に ValidateTrackedClean も必要になる。
+func (p *Preparer) ValidateReadyOwnership(ctx context.Context, repo discovery.Repository, target, oid string) error {
 	root, err := config.ExpandHome(p.Config.WorktreeRoot())
 	if err != nil {
 		return err
@@ -212,10 +221,7 @@ func (p *Preparer) ValidateReady(ctx context.Context, repo discovery.Repository,
 	if err != nil {
 		return err
 	}
-	if err := stateOwnershipFailure(p.validateExistingWorktreeOwned(ctx, repo, target, oid, slotID, []string{"READY"}, []string{"READY"}, true)); err != nil {
-		return err
-	}
-	return p.validateTrackedClean(ctx, target)
+	return stateOwnershipFailure(p.validateExistingWorktreeOwned(ctx, repo, target, oid, slotID, []string{"READY"}, []string{"READY"}, true))
 }
 
 // ValidateRetainedWorktree は保存時の HEAD と登録済みの slot・worktree の同一性を照合する。
@@ -362,7 +368,7 @@ func (p *Preparer) validateTrackedCleanOwned(ctx context.Context, target string,
 	if err := p.verifyPreparedTargetIdentity(lockedRoot, relative, identity); err != nil {
 		return fmt.Errorf("wx worktree ownership changed before %s: %w", stage, err)
 	}
-	if err := p.validateTrackedClean(ctx, target); err != nil {
+	if err := p.ValidateTrackedClean(ctx, target); err != nil {
 		return err
 	}
 	if err := p.verifyPreparedTargetIdentity(lockedRoot, relative, identity); err != nil {
@@ -376,7 +382,8 @@ func (p *Preparer) validateTrackedCleanOwned(ctx context.Context, target string,
 // 呼び出し元は slot を READY のまま残さず回収して補充へ回す。
 var ErrTrackedChanges = errors.New("prepared worktree has tracked changes")
 
-func (p *Preparer) validateTrackedClean(ctx context.Context, target string) error {
+// ValidateTrackedClean は所有権を確認済みの worktree で追跡対象に変更がないかを調べる。
+func (p *Preparer) ValidateTrackedClean(ctx context.Context, target string) error {
 	root, err := config.ExpandHome(p.Config.WorktreeRoot())
 	if err != nil {
 		return err

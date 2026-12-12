@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
@@ -411,20 +412,34 @@ type readyRepositoryResult struct {
 // ファイル I/O と Git 起動を伴うため repository ごとに並列で呼ばれる。
 // owner と preparer は候補 slot 全体で共有し、この経路は読み取りだけで両者の状態を変えない。
 func (m *Manager) readyRepositoryMatches(ctx context.Context, s state.Slot, preparer *workspace.Preparer, r pool.Resolved, stored state.SlotRepository, root string, owner *os.Root) (bool, error) {
+	// ソースと待機先は独立に読める。fingerprint が違う候補では所有権の結果を採用せず、
+	// index を更新し得る status は両方に合格してから実行する。
+	var wait sync.WaitGroup
+	var matched bool
+	var ownershipErr error
+	if stored.State == "READY" {
+		wait.Go(func() {
+			matched, ownershipErr = readyTargetOwned(ctx, preparer, r, stored, root, owner)
+		})
+	}
 	fp, err := workspace.FingerprintWithGit(ctx, m.git, s.Generation, r.OID, r.Repository, m.Config())
-	if err != nil {
+	wait.Wait()
+	if err != nil || fp != stored.Fingerprint {
 		return false, err
 	}
-	if fp != stored.Fingerprint {
-		return false, nil
-	}
 	if stored.State == "COLD" {
-		unmaterialized, coldErr := coldWorktreeUnmaterialized(owner, root, stored.WorktreePath)
-		if coldErr != nil || !unmaterialized {
-			return false, coldErr
-		}
-		return true, nil
+		return coldWorktreeUnmaterialized(owner, root, stored.WorktreePath)
 	}
+	if !matched || ownershipErr != nil {
+		return false, ownershipErr
+	}
+	if err := preparer.ValidateTrackedClean(ctx, stored.WorktreePath); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func readyTargetOwned(ctx context.Context, preparer *workspace.Preparer, r pool.Resolved, stored state.SlotRepository, root string, owner *os.Root) (bool, error) {
 	relative, ok := relativeWithinRoot(root, stored.WorktreePath)
 	if !ok {
 		return false, fmt.Errorf("%w: ready worktree path is outside wx root", state.ErrOwnership)
@@ -446,7 +461,7 @@ func (m *Manager) readyRepositoryMatches(ctx context.Context, s state.Slot, prep
 	if closeErr := directory.Close(); closeErr != nil {
 		return false, fmt.Errorf("%w: close ready worktree path: %w", state.ErrOwnership, closeErr)
 	}
-	if err := preparer.ValidateReady(ctx, r.Repository, stored.WorktreePath, r.OID); err != nil {
+	if err := preparer.ValidateReadyOwnership(ctx, r.Repository, stored.WorktreePath, r.OID); err != nil {
 		return false, err
 	}
 	return true, nil
