@@ -45,17 +45,20 @@ func ResolvePullRequests(ctx context.Context, git *gitx.Runner, w discovery.Work
 		occupied[string(repo.ID)] = true
 	}
 	remotes := map[string][]pullRequestRemote{}
-	for _, repo := range w.Repositories {
-		found, err := githubRemotes(ctx, git, repo)
-		if err != nil {
-			return nil, err
+	// repo=番号ならその repository だけを調べる。URL は一意性の確認に全件必要になる。
+	lookup := func(repo discovery.Repository) ([]pullRequestRemote, error) {
+		id := string(repo.ID)
+		if found, ok := remotes[id]; ok {
+			return found, nil
 		}
-		remotes[string(repo.ID)] = found
+		found, err := githubRemotes(ctx, git, repo)
+		remotes[id] = found
+		return found, err
 	}
 	var targets []pullRequestTarget
 	selected := map[string]bool{}
 	for _, spec := range specs {
-		target, err := resolvePullRequestTarget(w, remotes, spec)
+		target, err := resolvePullRequestTarget(w, lookup, spec)
 		if err != nil {
 			return nil, err
 		}
@@ -97,22 +100,24 @@ func ResolvePullRequests(ctx context.Context, git *gitx.Runner, w discovery.Work
 }
 
 func githubRemotes(ctx context.Context, git *gitx.Runner, repo discovery.Repository) ([]pullRequestRemote, error) {
-	result, err := git.Run(ctx, string(repo.MainPath), "remote")
+	result, err := git.Run(gitx.WithExpectedExitCodes(ctx, 1), string(repo.MainPath), "config", "-z", "--get-regexp", `^remote\..+\.url$`)
 	if err != nil {
+		var gitErr *gitx.Error
+		if ctx.Err() == nil && errors.As(err, &gitErr) && gitErr.Result.ExitCode == 1 && gitErr.Result.Stderr == "" {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var out []pullRequestRemote
-	for _, name := range strings.Fields(result.Stdout) {
-		result, err := git.Run(ctx, string(repo.MainPath), "config", "--get-all", "remote."+name+".url")
-		if err != nil {
-			var gitErr *gitx.Error
-			if ctx.Err() == nil && errors.As(err, &gitErr) && gitErr.Result.ExitCode == 1 && gitErr.Result.Stderr == "" {
-				continue
-			}
-			return nil, err
+	seen := map[string]bool{}
+	for record := range strings.SplitSeq(result.Stdout, "\x00") {
+		key, rawURL, _ := strings.Cut(record, "\n")
+		name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url")
+		// fetch は先頭の URL を使う。GitHub 以外でも後続の URL へ進めない。
+		if name == "" || seen[name] {
+			continue
 		}
-		// fetch が使う先頭の URL を照合し、SSH alias や URL 書換えの解決は行わない。
-		rawURL, _, _ := strings.Cut(strings.TrimSpace(result.Stdout), "\n")
+		seen[name] = true
 		if identity, ok := githubRepository(rawURL); ok {
 			out = append(out, pullRequestRemote{name: name, repository: identity})
 		}
@@ -172,7 +177,7 @@ func pullRequestNumber(raw string) (string, error) {
 	return strconv.FormatUint(number, 10), nil
 }
 
-func resolvePullRequestTarget(w discovery.Workspace, remotes map[string][]pullRequestRemote, spec string) (pullRequestTarget, error) {
+func resolvePullRequestTarget(w discovery.Workspace, lookup func(discovery.Repository) ([]pullRequestRemote, error), spec string) (pullRequestTarget, error) {
 	var repo discovery.Repository
 	var identity, number string
 	var err error
@@ -183,7 +188,11 @@ func resolvePullRequestTarget(w discovery.Workspace, remotes map[string][]pullRe
 		}
 		var matches []discovery.Repository
 		for _, candidate := range w.Repositories {
-			for _, remote := range remotes[string(candidate.ID)] {
+			found, err := lookup(candidate)
+			if err != nil {
+				return pullRequestTarget{}, err
+			}
+			for _, remote := range found {
 				if remote.repository == identity {
 					matches = append(matches, candidate)
 					break
@@ -214,7 +223,11 @@ func resolvePullRequestTarget(w discovery.Workspace, remotes map[string][]pullRe
 		}
 	}
 	var candidates []pullRequestRemote
-	for _, remote := range remotes[string(repo.ID)] {
+	found, err := lookup(repo)
+	if err != nil {
+		return pullRequestTarget{}, err
+	}
+	for _, remote := range found {
 		if identity == "" || remote.repository == identity {
 			candidates = append(candidates, remote)
 		}
