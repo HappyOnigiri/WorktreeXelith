@@ -806,7 +806,7 @@ func TestWorkspaceHelpersSurfaceFilesystemAndGitErrors(t *testing.T) {
 	defer func() { _ = owner.Close() }()
 	preparer := Preparer{Git: &gitx.Runner{Timeout: time.Second}, Config: cfg, OwnedRoot: owner, RootPath: root, RootID: testRootID}
 
-	if err := preparer.validateTrackedClean(context.Background(), filepath.Join(root, "missing")); err == nil {
+	if err := preparer.ValidateTrackedClean(context.Background(), filepath.Join(root, "missing")); err == nil {
 		t.Fatal("tracked-clean validation of a missing worktree succeeded")
 	}
 	if err := os.WriteFile(filepath.Join(repository, ".worktreeinclude"), []byte("[\n"), 0o600); err != nil {

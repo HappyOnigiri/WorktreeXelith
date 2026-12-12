@@ -267,7 +267,7 @@ func (p *Preparer) validateUpdating(ctx context.Context, repo discovery.Reposito
 	if err := p.validateUpdatingOwnership(ctx, repo, target, oid, slotID, identity); err != nil {
 		return err
 	}
-	return p.validateTrackedClean(ctx, target)
+	return p.ValidateTrackedClean(ctx, target)
 }
 
 // validateUpdatingOwnership は更新中のworktreeの所有権と、HEADが要求OIDのdetachedであることを確かめる。

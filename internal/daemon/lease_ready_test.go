@@ -77,7 +77,10 @@ func leaseReadyRepositoryRow(t *testing.T, manager *Manager, slot state.Slot, r 
 		row.BaseOID = "wrong-base"
 	case "fingerprint":
 		row.Fingerprint = "wrong-fingerprint"
-	case "ownership":
+	case "ownership", "both":
+		if breakage == "both" {
+			row.Fingerprint = "wrong-fingerprint"
+		}
 		// worktree として実体はあるが Git の所有権 marker が無い状態。ValidateReady が ownership error を返す。
 		if err := os.MkdirAll(filepath.Join(slot.Path, dirName), 0o700); err != nil {
 			t.Fatal(err)
@@ -95,6 +98,7 @@ func TestLeaseReadyMatchesEvaluatesRepositoriesInIndexOrder(t *testing.T) {
 		want      bool
 		wantError bool
 	}{
+		{name: "fingerprint mismatch precedes ownership failure in the same repository", breakage: [2]string{"both", "ownership"}},
 		{name: "both repositories fail ownership", breakage: [2]string{"ownership", "ownership"}, wantError: true},
 		{name: "second repository has a stale base", breakage: [2]string{"", "base"}},
 		{name: "mismatch at the lower index wins over a later error", breakage: [2]string{"fingerprint", "ownership"}},
