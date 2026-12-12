@@ -324,17 +324,8 @@ func (m *Manager) Forget(ctx context.Context, path string, discardRecovery bool)
 		return result, err
 	}
 	defer unlock()
-	blockers, err := m.store.WorkspaceForgetBlockers(ctx, string(canonical))
-	if err != nil {
-		return result, err
-	}
-	// 断る理由は実体を1つも消す前に判定する。回収してから断ると、待機枠と補充だけが失われる。
-	if err := blockers.Err(); err != nil && (!discardRecovery || errors.Is(err, state.ErrWorkspaceInUse)) {
-		return result, err
-	}
-	// FinishRemoval は削除のたびに補充を予約するため、回収の前に止める。
-	// 止めずに消すと hot な workspace では補充が走り、解除が実行中の job で落ちるか slot が復活する。
-	if err := m.store.SuspendReplenish(ctx, string(w.ID), state.SuspendReplenishReasonForget, string(canonical)); err != nil {
+	// 判定と補充停止を同じ transaction で確定し、pending の補充確認を worker が実行中へ進める競合を閉じる。
+	if err := m.store.BeginWorkspaceForget(ctx, string(canonical), discardRecovery); err != nil {
 		return result, err
 	}
 	if discardRecovery {

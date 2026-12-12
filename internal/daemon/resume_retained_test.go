@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"os"
@@ -215,12 +216,23 @@ func TestForgetProtectsLeasedRetainedWorktreeAndDiscardsArchivedHistory(t *testi
 	}
 	archiveResumeFixture(t, f, next)
 	waitUntil(t, 10*time.Second, func() bool {
-		blockers, err := f.Store.WorkspaceForgetBlockers(ctx, repo)
-		return err == nil && blockers.ActiveJobs == 0
+		diagnostics, err := f.Store.StatusDiagnostics(ctx)
+		return err == nil && diagnostics.Jobs.Pending == 0 && diagnostics.Jobs.Running == 0
 	})
+	workspace, err := f.Store.WorkspaceByRoot(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.Store.CreateJob(ctx, "ENSURE_STANDBY", string(workspace.ID), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := f.Manager.Forget(ctx, repo, true)
 	if err != nil || result.DiscardedSessions != 2 || result.ReclaimedSlots != 1 {
 		t.Fatalf("forget with only retained history: %+v, %v", result, err)
+	}
+	if _, err := f.Store.JobByID(ctx, pending.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("pending standby job after forget: %v, want it deleted", err)
 	}
 	if refs := gitOutput(t, repo, "for-each-ref", "refs/wx/recovery"); refs != "" {
 		t.Fatalf("recovery refs remained after forget: %s", refs)

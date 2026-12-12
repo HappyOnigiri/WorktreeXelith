@@ -65,12 +65,26 @@ func (s *Store) ClaimJob(ctx context.Context, id, owner string) (Job, error) {
 		return Job{}, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE jobs SET state='RUNNING',attempt=attempt+1,started_at=?,lease_owner=?,lease_expires_at=? WHERE id=? AND state='PENDING' AND (not_before IS NULL OR not_before<=?)`, now(), owner, FormatTime(time.Now().Add(jobLease)), id, now())
+	res, err := tx.ExecContext(ctx, `UPDATE jobs SET state='RUNNING',attempt=attempt+1,started_at=?,lease_owner=?,lease_expires_at=? WHERE id=? AND state='PENDING' AND (not_before IS NULL OR not_before<=?)
+		AND NOT (kind='ENSURE_STANDBY' AND EXISTS (SELECT 1 FROM replenish_suspensions rs WHERE rs.workspace_id=jobs.workspace_id))`, now(), owner, FormatTime(time.Now().Add(jobLease)), id, now())
 	if err != nil {
 		return Job{}, err
 	}
 	n, _ := res.RowsAffected()
 	if n != 1 {
+		// 停止前に作られたものや別経路から残った確認も、停止中は実行待ちに残さない。
+		res, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id=? AND kind='ENSURE_STANDBY' AND state='PENDING'
+			AND EXISTS (SELECT 1 FROM replenish_suspensions rs WHERE rs.workspace_id=jobs.workspace_id)`, id)
+		if err != nil {
+			return Job{}, err
+		}
+		deleted, _ := res.RowsAffected()
+		if deleted == 1 {
+			if err := tx.Commit(); err != nil {
+				return Job{}, err
+			}
+			return Job{}, errors.New("job is not pending")
+		}
 		return Job{}, errors.New("job is not pending")
 	}
 	// ここでは UPDATE の RETURNING ではなく別の SELECT が必要である。RETURNING は文自身が書いた row image だけを返し、

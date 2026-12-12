@@ -40,6 +40,38 @@ func (b ForgetBlockers) Err() error {
 	return nil
 }
 
+// BeginWorkspaceForget は忘却の判定、補充停止、未開始の補充確認の削除を一つの transaction で確定する。
+// PENDING の ENSURE_STANDBY は利用中と数えないため、判定後に worker が取得しないよう同時に取り除く。
+func (s *Store) BeginWorkspaceForget(ctx context.Context, root string, discardRecovery bool) error {
+	s.writer.Lock()
+	defer s.writer.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var workspaceID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM workspaces WHERE root_path=?`, root).Scan(&workspaceID); err != nil {
+		return err
+	}
+	blockers, err := forgetBlockers(ctx, tx, workspaceID, true)
+	if err != nil {
+		return err
+	}
+	if err := blockers.Err(); err != nil && (!discardRecovery || errors.Is(err, ErrWorkspaceInUse)) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO replenish_suspensions(workspace_id,reason,detail,suspended_at) VALUES(?,?,?,?)
+		ON CONFLICT(workspace_id) DO NOTHING`, workspaceID, SuspendReplenishReasonForget, root, now()); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE kind='ENSURE_STANDBY' AND workspace_id=? AND state='PENDING'`, workspaceID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // forgetBlockers は forget を断る理由を数える。
 // pendingReclaim は呼び出し側がこの後 READY・STALE・FAILED の未貸出 slot を回収することを表し、
 // その場合だけそれらを数えない。ForgetWorkspace 自身は回収しないので false で呼ぶ。

@@ -25,6 +25,12 @@ func standbyCountTx(ctx context.Context, tx *sql.Tx, workspaceID string) (int, e
 	return n, err
 }
 
+func replenishSuspendedTx(ctx context.Context, tx *sql.Tx, workspaceID string) (bool, error) {
+	var suspended bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM replenish_suspensions WHERE workspace_id=?)`, workspaceID).Scan(&suspended)
+	return suspended, err
+}
+
 func (s *Store) StandbyCount(ctx context.Context, workspaceID string) int {
 	var n int
 	if err := s.db.QueryRowContext(ctx, standbyQuery, workspaceID).Scan(&n); err != nil {
@@ -33,11 +39,18 @@ func (s *Store) StandbyCount(ctx context.Context, workspaceID string) int {
 	return n
 }
 
-// ensureStandbyJobTx は workspace の ENSURE_STANDBY を1件だけ確保し、今回新しく登録したかを返す。
+// ensureStandbyJobTx は停止中でなければ workspace の ENSURE_STANDBY を1件だけ確保し、新規登録したかを返す。
 // 既に PENDING・RUNNING があるときはそれを返す。補充の確認は不足を数え直すだけなので、同じ確認を積み増しても意味がない。
 func ensureStandbyJobTx(ctx context.Context, tx *sql.Tx, workspaceID string) (Job, bool, error) {
+	suspended, err := replenishSuspendedTx(ctx, tx, workspaceID)
+	if err != nil {
+		return Job{}, false, err
+	}
+	if suspended {
+		return Job{}, false, nil
+	}
 	var job Job
-	err := tx.QueryRowContext(ctx, `SELECT id,state FROM jobs WHERE kind='ENSURE_STANDBY' AND workspace_id=? AND state IN ('PENDING','RUNNING')
+	err = tx.QueryRowContext(ctx, `SELECT id,state FROM jobs WHERE kind='ENSURE_STANDBY' AND workspace_id=? AND state IN ('PENDING','RUNNING')
 		ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,id LIMIT 1`, workspaceID).Scan(&job.ID, &job.State)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -98,9 +111,9 @@ func (s *Store) RetryStandbyReplenishment(ctx context.Context, workspaceID strin
 	return StandbyReplenishmentRetry{Generation: generation, Suspended: removed > 0, Job: job}, nil
 }
 
-// recordStandbySuccessTx は通常 session の準備成功を一度だけ記録し、
-// その時点で既に終了している FAILED の待機失敗だけを同じ transaction で除外する（QUARANTINED は枠に数えないので対象外）。
+// recordStandbySuccessTx は通常 session の準備成功と終了済み FAILED 待機の除外を一度だけ記録する。
 // ensureAfterSuccess は READY 貸出や起動回収のように、失敗が無くても補充を再確認する経路で指定する。
+// 停止中も成功と除外は記録するが、再確認 job は作らない。
 func recordStandbySuccessTx(ctx context.Context, tx *sql.Tx, sessionID string, ensureAfterSuccess bool) (Job, bool, bool, error) {
 	var workspaceID string
 	var generation int
@@ -142,6 +155,13 @@ func recordStandbySuccessTx(ctx context.Context, tx *sql.Tx, sessionID string, e
 	}
 	excluded, _ := res.RowsAffected()
 	if excluded == 0 && !ensureAfterSuccess {
+		return Job{}, false, true, nil
+	}
+	suspended, err := replenishSuspendedTx(ctx, tx, workspaceID)
+	if err != nil {
+		return Job{}, false, false, err
+	}
+	if suspended {
 		return Job{}, false, true, nil
 	}
 	job, err := newJob("ENSURE_STANDBY", workspaceID, "", "")

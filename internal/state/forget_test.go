@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -143,6 +144,92 @@ func TestForgetBlockersSeparateReclaimableSlotsFromRefusals(t *testing.T) {
 	}
 	if err := store.ForgetWorkspace(ctx, "/workspace"); !errors.Is(err, ErrWorkspaceInUse) {
 		t.Fatalf("forget error=%v, want the unreclaimed slot to be refused", err)
+	}
+}
+
+func TestBeginWorkspaceForgetCancelsPendingStandbyJob(t *testing.T) {
+	t.Parallel()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	ctx := context.Background()
+	job, err := store.CreateJob(ctx, "ENSURE_STANDBY", "workspace", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginWorkspaceForget(ctx, "/workspace", true); err != nil {
+		t.Fatalf("begin forget: %v", err)
+	}
+	if _, err := store.ClaimJob(ctx, job.ID, "worker"); err == nil {
+		t.Fatal("pending standby job was claimable after forget began")
+	}
+	if _, err := store.JobByID(ctx, job.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("pending standby job=%v, want it deleted", err)
+	}
+	var reason string
+	if err := store.db.QueryRowContext(ctx, `SELECT reason FROM replenish_suspensions WHERE workspace_id='workspace'`).Scan(&reason); err != nil || reason != SuspendReplenishReasonForget {
+		t.Fatalf("replenishment suspension=%q, %v", reason, err)
+	}
+}
+
+func TestBeginWorkspaceForgetRefusesRunningStandbyJobWithoutSuspending(t *testing.T) {
+	t.Parallel()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	ctx := context.Background()
+	job, err := store.CreateJob(ctx, "ENSURE_STANDBY", "workspace", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimJob(ctx, job.ID, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginWorkspaceForget(ctx, "/workspace", true); !errors.Is(err, ErrWorkspaceInUse) {
+		t.Fatalf("begin forget error=%v, want ErrWorkspaceInUse", err)
+	}
+	stored, err := store.JobByID(ctx, job.ID)
+	if err != nil || stored.State != "RUNNING" {
+		t.Fatalf("running standby job=%+v, %v", stored, err)
+	}
+	var suspensions int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM replenish_suspensions WHERE workspace_id='workspace'`).Scan(&suspensions); err != nil || suspensions != 0 {
+		t.Fatalf("replenishment suspensions=%d, %v; want none", suspensions, err)
+	}
+}
+
+func TestBeginWorkspaceForgetPreservesExistingSuspensionReason(t *testing.T) {
+	t.Parallel()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	ctx := context.Background()
+	if err := store.SuspendReplenish(ctx, "workspace", SuspendReplenishReasonStandbyFailure, "earlier-job"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginWorkspaceForget(ctx, "/workspace", true); err != nil {
+		t.Fatalf("begin forget: %v", err)
+	}
+	var reason, detail string
+	if err := store.db.QueryRowContext(ctx, `SELECT reason,detail FROM replenish_suspensions WHERE workspace_id='workspace'`).Scan(&reason, &detail); err != nil || reason != SuspendReplenishReasonStandbyFailure || detail != "earlier-job" {
+		t.Fatalf("suspension reason=%q detail=%q err=%v, want the original reason", reason, detail, err)
+	}
+}
+
+func TestClaimJobDiscardsPendingStandbyCheckWhileSuspended(t *testing.T) {
+	t.Parallel()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	ctx := context.Background()
+	if err := store.SuspendReplenish(ctx, "workspace", SuspendReplenishReasonForget, "/workspace"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.CreateJob(ctx, "ENSURE_STANDBY", "workspace", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ClaimJob(ctx, job.ID, "worker"); err == nil {
+		t.Fatal("standby check was claimable while replenishment was suspended")
+	}
+	if _, err := store.JobByID(ctx, job.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("suspended standby check=%v, want it discarded", err)
 	}
 }
 
