@@ -80,6 +80,9 @@ func flaggedPathsInDiff(flags IndexFlags, diff updateTreeDiff) []string {
 // 新OIDで消えるpathとmodeが通常file以外へ変わるpathはflagを張り直す先が無く、退避内容を書き戻すと残骸になる。
 // 退避はメモリに持つため、件数と合計サイズの上限も同じく書込み前に判定する。
 func (p *Preparer) rejectUnrestorableFlaggedPaths(ctx context.Context, target, identity string, diff updateTreeDiff, root *os.Root) error {
+	if len(diff.newModes) == 0 {
+		return nil
+	}
 	flags, err := p.readWorktreeIndexFlags(ctx, target, identity)
 	if err != nil {
 		return err

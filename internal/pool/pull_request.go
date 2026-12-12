@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/discovery"
 	"github.com/HappyOnigiri/WorktreeX/internal/gitx"
@@ -44,17 +45,12 @@ func ResolvePullRequests(ctx context.Context, git *gitx.Runner, w discovery.Work
 		}
 		occupied[string(repo.ID)] = true
 	}
-	remotes := map[string][]pullRequestRemote{}
-	// repo=番号ならその repository だけを調べる。URL は一意性の確認に全件必要になる。
-	lookup := func(repo discovery.Repository) ([]pullRequestRemote, error) {
-		id := string(repo.ID)
-		if found, ok := remotes[id]; ok {
-			return found, nil
-		}
-		found, err := githubRemotes(ctx, git, repo)
-		remotes[id] = found
-		return found, err
+	// URL の一意性を調べるときだけ全件を並列に読む。番号指定は選択先だけを読む。
+	remotes := make(map[string]func() ([]pullRequestRemote, error), len(w.Repositories))
+	for _, repo := range w.Repositories {
+		remotes[string(repo.ID)] = sync.OnceValues(func() ([]pullRequestRemote, error) { return githubRemotes(ctx, git, repo) })
 	}
+	lookup := func(repo discovery.Repository) ([]pullRequestRemote, error) { return remotes[string(repo.ID)]() }
 	var targets []pullRequestTarget
 	selected := map[string]bool{}
 	for _, spec := range specs {
@@ -186,17 +182,25 @@ func resolvePullRequestTarget(w discovery.Workspace, lookup func(discovery.Repos
 		if err != nil {
 			return pullRequestTarget{}, err
 		}
-		var matches []discovery.Repository
-		for _, candidate := range w.Repositories {
-			found, err := lookup(candidate)
-			if err != nil {
-				return pullRequestTarget{}, err
-			}
+		matched := make([]bool, len(w.Repositories))
+		errs := make([]error, len(w.Repositories))
+		gitx.ParallelChecks(len(w.Repositories), func(i int) {
+			found, lookupErr := lookup(w.Repositories[i])
+			errs[i] = lookupErr
 			for _, remote := range found {
 				if remote.repository == identity {
-					matches = append(matches, candidate)
+					matched[i] = true
 					break
 				}
+			}
+		})
+		var matches []discovery.Repository
+		for i, candidate := range w.Repositories {
+			if errs[i] != nil {
+				return pullRequestTarget{}, errs[i]
+			}
+			if matched[i] {
+				matches = append(matches, candidate)
 			}
 		}
 		if len(matches) != 1 {

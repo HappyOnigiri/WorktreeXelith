@@ -119,37 +119,12 @@ func (p *Preparer) validateExistingWorktreeOwned(ctx context.Context, repo disco
 	if err != nil || gitMarker.Mode()&os.ModeSymlink != 0 {
 		return errors.New("missing or unsafe .git marker")
 	}
-	common, err := p.runGitInDirectory(ctx, targetRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return err
-	}
-	expectedCommon, err := filepath.EvalSymlinks(string(repo.CommonDir))
-	if err != nil {
-		return err
-	}
-	actualCommon, err := filepath.EvalSymlinks(strings.TrimSpace(common.Stdout))
-	if err != nil || actualCommon != expectedCommon {
-		return errors.New("common Git directory does not match")
-	}
 	// Git の worktree registry は add/lock/unlock/remove が同じ common directory の
 	// 管理情報を書き換える。検証だけを lock 外で行うと、list が worktrees/*/locked
 	// を読む途中で entry の更新を跨ぎ、存在しない locked を読んで所有権不明にする。
 	return p.Git.WithCommonDirLock(ctx, string(repo.CommonDir), func(lockCtx context.Context) error {
-		head, err := p.runGitInDirectory(lockCtx, targetRoot, "rev-parse", "HEAD")
-		if interrupt := interrupted(err); interrupt != nil {
-			return interrupt
-		}
-		detached := false
-		if err == nil {
-			_, detachedErr := p.runGitInDirectory(gitx.WithExpectedExitCodes(lockCtx, 1), targetRoot, "symbolic-ref", "-q", "HEAD")
-			if interrupt := interrupted(detachedErr); interrupt != nil {
-				return interrupt
-			}
-			var gitErr *gitx.Error
-			detached = errors.As(detachedErr, &gitErr) && gitErr.Result.ExitCode == 1
-		}
-		if err != nil || strings.TrimSpace(head.Stdout) != oid || !detached {
-			return errors.New("HEAD is not the expected detached commit")
+		if err := p.validateGitIdentity(lockCtx, targetRoot, repo, oid); err != nil {
+			return err
 		}
 		if err := ValidateRegisteredWorktreeAt(lockCtx, p.Git, string(repo.MainPath), owner, root, relativeTarget, targetIdentity, slotID, slotID != ""); err != nil {
 			return err
@@ -171,6 +146,53 @@ func (p *Preparer) validateExistingWorktreeOwned(ctx context.Context, repo disco
 		}
 		return nil
 	})
+}
+
+// detached HEAD は --symbolic-full-name で HEAD 自身に解決される。
+// パスに改行が含まれても取り違えないよう、既知の OID と HEAD を末尾から照合する。
+// 未作成の HEAD や曖昧な ref 名では個別に問い合わせ、common directory の不一致を先に報告する。
+func (p *Preparer) validateGitIdentity(ctx context.Context, targetRoot *os.File, repo discovery.Repository, oid string) error {
+	metadata, err := p.runGitInDirectory(ctx, targetRoot, "rev-parse", "--path-format=absolute", "--git-common-dir", "HEAD", "--symbolic-full-name", "HEAD")
+	if interrupt := interrupted(err); interrupt != nil {
+		return interrupt
+	}
+	commonPath, matched := strings.CutSuffix(metadata.Stdout, "\n"+oid+"\nHEAD\n")
+	matched = matched && err == nil && metadata.Stderr == ""
+	if !matched {
+		common, err := p.runGitInDirectory(ctx, targetRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return err
+		}
+		commonPath = strings.TrimSuffix(common.Stdout, "\n")
+	}
+	expectedCommon, err := filepath.EvalSymlinks(string(repo.CommonDir))
+	if err != nil {
+		return err
+	}
+	actualCommon, err := filepath.EvalSymlinks(commonPath)
+	if err != nil || actualCommon != expectedCommon {
+		return errors.New("common Git directory does not match")
+	}
+	if matched {
+		return nil
+	}
+	head, err := p.runGitInDirectory(ctx, targetRoot, "rev-parse", "HEAD")
+	if interrupt := interrupted(err); interrupt != nil {
+		return interrupt
+	}
+	detached := false
+	if err == nil {
+		_, detachedErr := p.runGitInDirectory(gitx.WithExpectedExitCodes(ctx, 1), targetRoot, "symbolic-ref", "-q", "HEAD")
+		if interrupt := interrupted(detachedErr); interrupt != nil {
+			return interrupt
+		}
+		var gitErr *gitx.Error
+		detached = errors.As(detachedErr, &gitErr) && gitErr.Result.ExitCode == 1
+	}
+	if err != nil || strings.TrimSpace(head.Stdout) != oid || !detached {
+		return errors.New("HEAD is not the expected detached commit")
+	}
+	return nil
 }
 
 // ValidateReady は、保存済み READY worktree を安全に lease できる physical および Git-administrative invariant を検証する。

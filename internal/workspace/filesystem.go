@@ -107,28 +107,6 @@ func verifyPinnedRepositoryPath(root *os.Root, path string) error {
 	return nil
 }
 
-// safeGlob は physical root 配下で symlink を一度も辿らず pattern を走査する。
-// filepath.Glob は match 結果を検査する前に symlink ancestor を辿るため使わない。
-func safeGlob(root, pattern string) ([]string, error) {
-	absoluteRoot, err := filepath.Abs(filepath.Clean(root))
-	if err != nil {
-		return nil, err
-	}
-	owner, err := OpenPhysicalRoot(absoluteRoot)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = owner.Close() }()
-	matches, err := safeGlobAt(owner, pattern)
-	if err != nil {
-		return nil, err
-	}
-	for index := range matches {
-		matches[index] = filepath.Join(absoluteRoot, matches[index])
-	}
-	return matches, nil
-}
-
 // safeGlobAt は呼び出し側が pin した root descriptor 上で pattern を走査し、root 相対の match を返す。
 // root path 文字列から開き直さないため、TOCTOU 対策で descriptor を保持する経路からも使える。
 func safeGlobAt(owner *os.Root, pattern string) ([]string, error) {

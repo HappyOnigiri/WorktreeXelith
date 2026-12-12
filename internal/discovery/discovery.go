@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/domain"
@@ -31,8 +32,33 @@ type Workspace struct {
 	Repositories []Repository
 }
 type Discoverer struct {
-	Git    *gitx.Runner
-	Config config.Config
+	Git        *gitx.Runner
+	Config     config.Config
+	skipBranch bool
+}
+
+// ResolveLayout は起点の決定が不要な初回セットアップ用に配置だけを解決する。
+func (d Discoverer) ResolveLayout(ctx context.Context, cwd string) (Workspace, error) {
+	d.skipBranch = true
+	return d.Resolve(ctx, cwd)
+}
+
+// パス自体に改行があれば出力の境界を特定できないため個別に問い合わせる。
+func (d *Discoverer) worktreePaths(ctx context.Context, cwd string) (string, string, error) {
+	res, err := d.Git.Run(ctx, cwd, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", "", err
+	}
+	top, common, ok := strings.Cut(strings.TrimSuffix(res.Stdout, "\n"), "\n")
+	if ok && !strings.Contains(common, "\n") && top != "" && common != "" {
+		return top, common, nil
+	}
+	res, err = d.Git.Run(ctx, cwd, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", err
+	}
+	commonRes, err := d.Git.Run(ctx, cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return strings.TrimSuffix(res.Stdout, "\n"), strings.TrimSuffix(commonRes.Stdout, "\n"), err
 }
 
 func (d *Discoverer) Resolve(ctx context.Context, cwd string) (Workspace, error) {
@@ -40,9 +66,9 @@ func (d *Discoverer) Resolve(ctx context.Context, cwd string) (Workspace, error)
 	if err != nil {
 		return Workspace{}, err
 	}
-	res, err := d.Git.Run(ctx, string(canonical), "rev-parse", "--show-toplevel")
+	top, common, err := d.worktreePaths(ctx, string(canonical))
 	if err == nil {
-		return d.repositoryWorkspace(ctx, strings.TrimSpace(res.Stdout))
+		return d.repositoryWorkspace(ctx, top, common)
 	}
 	if !gitx.IsNotRepository(err) {
 		return Workspace{}, fmt.Errorf("discover Git repository for %s: %w", canonical, err)
@@ -53,8 +79,8 @@ func (d *Discoverer) Resolve(ctx context.Context, cwd string) (Workspace, error)
 // repositoryWorkspace は単一 repository の workspace を作る。workspace root には空を渡し、
 // 設定 scope を root ではなく Git が報告する main worktree に合わせる。cwd が linked worktree のとき
 // root はその checkout を指し、main worktree に設定した既定 branch などの override を取り逃すためである。
-func (d *Discoverer) repositoryWorkspace(ctx context.Context, root string) (Workspace, error) {
-	repo, err := d.inspectRepoForWorkspace(ctx, "", root, ".")
+func (d *Discoverer) repositoryWorkspace(ctx context.Context, root, common string) (Workspace, error) {
+	repo, err := d.inspectRepoForWorkspace(ctx, "", root, ".", common)
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -86,7 +112,7 @@ func (d *Discoverer) ResolveFromCommonDir(ctx context.Context, commonDir string)
 		if main == "" {
 			return errors.New("git did not report a main worktree from its common directory")
 		}
-		workspace, err = d.repositoryWorkspace(lockCtx, main)
+		workspace, err = d.repositoryWorkspace(lockCtx, main, "")
 		if err != nil {
 			return err
 		}
@@ -99,18 +125,21 @@ func (d *Discoverer) ResolveFromCommonDir(ctx context.Context, commonDir string)
 }
 
 func (d *Discoverer) inspectRepo(ctx context.Context, root, relative string) (Repository, error) {
-	return d.inspectRepoForWorkspace(ctx, root, root, relative)
+	return d.inspectRepoForWorkspace(ctx, root, root, relative, "")
 }
 
 // inspectRepoForWorkspace は root の repository を調べ、workspaceRoot を設定の scope として override を解決する。
 // workspaceRoot が空なら、Git が報告した main worktree を scope にする。単一 repository の workspace は
 // main worktree 自身を root とするため、linked worktree から解決しても同じ設定が当たる。
-func (d *Discoverer) inspectRepoForWorkspace(ctx context.Context, workspaceRoot, root, relative string) (Repository, error) {
-	commonRes, err := d.Git.Run(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return Repository{}, err
+func (d *Discoverer) inspectRepoForWorkspace(ctx context.Context, workspaceRoot, root, relative, commonPath string) (Repository, error) {
+	if commonPath == "" {
+		commonRes, err := d.Git.Run(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+		if err != nil {
+			return Repository{}, err
+		}
+		commonPath = strings.TrimSuffix(commonRes.Stdout, "\n")
 	}
-	common, err := domain.Canonicalize(strings.TrimSpace(commonRes.Stdout))
+	common, err := domain.Canonicalize(commonPath)
 	if err != nil {
 		return Repository{}, err
 	}
@@ -144,14 +173,20 @@ func (d *Discoverer) inspectRepoForWorkspace(ctx context.Context, workspaceRoot,
 			scope = string(mainPath)
 		}
 		override := d.Config.RepositoryFor(scope, relative, string(mainPath))
+		var remote string
 		branch := override.DefaultBranch
-		if branch == "" {
+		if branch == "" && !d.skipBranch {
+			var wait sync.WaitGroup
+			wait.Go(func() { remote = d.remoteName(lockCtx, string(mainPath)) })
 			branch, err = d.resolveDefaultBranch(lockCtx, string(mainPath))
+			wait.Wait()
 			if err != nil {
 				return fmt.Errorf("resolve default branch for %s: %w", mainPath, err)
 			}
+		} else {
+			remote = d.remoteName(lockCtx, string(mainPath))
 		}
-		repository = Repository{ID: domain.RepositoryID(domain.StableID(string(common))), MainPath: mainPath, CommonDir: common, RelativePath: filepath.Clean(relative), RemoteName: d.remoteName(lockCtx, string(mainPath)), DefaultBranch: branch}
+		repository = Repository{ID: domain.RepositoryID(domain.StableID(string(common))), MainPath: mainPath, CommonDir: common, RelativePath: filepath.Clean(relative), RemoteName: remote, DefaultBranch: branch}
 		return nil
 	})
 	return repository, err
@@ -233,17 +268,36 @@ func repositoryIsMainWorktree(root string, repo Repository) bool {
 func (d *Discoverer) multiWorkspace(ctx context.Context, root string) (Workspace, error) {
 	ctx, cancel := context.WithTimeout(ctx, d.Config.System.Discovery.Timeout.Duration)
 	defer cancel()
-	var repos []Repository
-	err := d.walkRepositories(ctx, root, func(configRoot, path, rel string) error {
-		repo, err := d.inspectRepoForWorkspace(ctx, configRoot, path, rel)
-		if err != nil {
-			return err
-		}
-		repos = append(repos, repo)
+	type location struct{ scope, path, relative string }
+	var paths []location
+	err := d.walkRepositories(ctx, root, func(scope, path, rel string) error {
+		paths = append(paths, location{scope, path, rel})
 		return nil
 	})
 	if err != nil {
 		return Workspace{}, err
+	}
+	repos := make([]Repository, len(paths))
+	errs := make([]error, len(paths))
+	check := func(i int) {
+		loc := paths[i]
+		repos[i], errs[i] = d.inspectRepoForWorkspace(ctx, loc.scope, loc.path, loc.relative, "")
+	}
+	// ジョブの実行枠はロック待ちで解放されるため、複数の待機者で共有しない。
+	if gitx.LockWaiterFrom(ctx) != nil {
+		for i := range paths {
+			check(i)
+			if errs[i] != nil {
+				break
+			}
+		}
+	} else {
+		gitx.ParallelChecks(len(paths), check)
+	}
+	for _, err := range errs {
+		if err != nil {
+			return Workspace{}, err
+		}
 	}
 	if len(repos) == 0 {
 		return Workspace{}, fmt.Errorf("no Git repositories found below %s", root)
@@ -350,7 +404,8 @@ func (d *Discoverer) MainWorktree(ctx context.Context, cwd string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if _, err := d.Git.Run(ctx, string(canonical), "rev-parse", "--show-toplevel"); err != nil {
+	_, commonPath, err := d.worktreePaths(ctx, string(canonical))
+	if err != nil {
 		if !gitx.IsNotRepository(err) {
 			return "", fmt.Errorf("discover Git repository root for %s: %w", canonical, err)
 		}
@@ -359,11 +414,7 @@ func (d *Discoverer) MainWorktree(ctx context.Context, cwd string) (string, erro
 		}
 		return "", fmt.Errorf("%s is %w", canonical, ErrNotRepository)
 	}
-	commonRes, err := d.Git.Run(ctx, string(canonical), "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return "", err
-	}
-	common, err := domain.Canonicalize(strings.TrimSpace(commonRes.Stdout))
+	common, err := domain.Canonicalize(commonPath)
 	if err != nil {
 		return "", err
 	}

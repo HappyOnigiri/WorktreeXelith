@@ -126,6 +126,9 @@ type gitlinkChange struct {
 // readUpdateTreeDiff は source で旧OIDと要求OIDのtreeを比べる。
 // rename検出は旧名を落として集合を狭めるため切り、submoduleの無視設定はgitlinkの変化を隠すため打ち消す。
 func (p *Preparer) readUpdateTreeDiff(ctx context.Context, repo discovery.Repository, oldOID, newOID string) (updateTreeDiff, error) {
+	if oldOID == newOID && oldOID != "" {
+		return updateTreeDiff{}, nil
+	}
 	result, err := p.Git.Run(ctx, string(repo.MainPath), "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", oldOID, newOID)
 	if err != nil {
 		return updateTreeDiff{}, err

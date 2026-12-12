@@ -710,3 +710,28 @@ func TestScopedCOWLeftoverSearchCoversCandidateDirectories(t *testing.T) {
 		t.Fatalf("leftover was not retained: %q %v", data, err)
 	}
 }
+
+func TestValidateRecordedPlacementsReportsFirstMismatchAcrossBatches(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("valid", []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("ok"))
+	placements := make([]state.Placement, 257)
+	for i := range placements {
+		placements[i] = state.Placement{Kind: "copy", RelativePath: "valid", ContentSHA256: hex.EncodeToString(sum[:])}
+	}
+	if err := validateRecordedPlacements(root, placements); err != nil {
+		t.Fatal(err)
+	}
+	placements[100].RelativePath = "first"
+	placements[200].RelativePath = "later"
+	if err := validateRecordedPlacements(root, placements); err == nil || !strings.Contains(err.Error(), "first") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

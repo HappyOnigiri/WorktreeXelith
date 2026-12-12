@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -630,4 +631,51 @@ func TestFingerprintFollowsRepositoryCopyMode(t *testing.T) {
 	if afterB != beforeB {
 		t.Fatalf("another repository's fingerprint changed: %s want=%s", afterB, beforeB)
 	}
+}
+
+func fingerprintPath(h hash.Hash, root, path string) error {
+	absoluteRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return err
+	}
+	absolutePath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absoluteRoot, absolutePath)
+	if err != nil {
+		return err
+	}
+	rel, err = safeRelative(rel)
+	if err != nil {
+		return err
+	}
+	rootHandle, err := OpenPhysicalRoot(absoluteRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rootHandle.Close() }()
+	return fingerprintRootPath(h, rootHandle, rel, rel)
+}
+
+// safeGlob は physical root 配下で symlink を一度も辿らず pattern を走査する。
+// filepath.Glob は match 結果を検査する前に symlink ancestor を辿るため使わない。
+func safeGlob(root, pattern string) ([]string, error) {
+	absoluteRoot, err := filepath.Abs(filepath.Clean(root))
+	if err != nil {
+		return nil, err
+	}
+	owner, err := OpenPhysicalRoot(absoluteRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = owner.Close() }()
+	matches, err := safeGlobAt(owner, pattern)
+	if err != nil {
+		return nil, err
+	}
+	for index := range matches {
+		matches[index] = filepath.Join(absoluteRoot, matches[index])
+	}
+	return matches, nil
 }

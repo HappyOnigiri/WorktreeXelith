@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -169,7 +170,7 @@ func fingerprintWithSchemaAndSparse(schema, generation int, oid string, repo dis
 	}
 	for _, rel := range defaults {
 		seenIncludes[rel] = true
-		if err := fingerprintPath(h, mainPath, filepath.Join(mainPath, rel)); err != nil {
+		if err := fingerprintRootPath(h, sourceRoot, rel, rel); err != nil {
 			return "", err
 		}
 	}
@@ -178,16 +179,12 @@ func fingerprintWithSchemaAndSparse(schema, generation int, oid string, repo dis
 		if filepath.IsAbs(pattern) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return "", fmt.Errorf("unsafe .worktreeinclude pattern %q", pattern)
 		}
-		matches, err := safeGlob(mainPath, pattern)
+		matches, err := safeGlobAt(sourceRoot, pattern)
 		if err != nil {
 			return "", err
 		}
 		for _, match := range matches {
-			rel, err := filepath.Rel(mainPath, match)
-			if err != nil {
-				return "", err
-			}
-			rel, err = safeRelative(rel)
+			rel, err := safeRelative(match)
 			if err != nil {
 				return "", err
 			}
@@ -195,7 +192,7 @@ func fingerprintWithSchemaAndSparse(schema, generation int, oid string, repo dis
 				continue
 			}
 			seenIncludes[rel] = true
-			if err := fingerprintPath(h, string(repo.MainPath), match); err != nil {
+			if err := fingerprintRootPath(h, sourceRoot, rel, rel); err != nil {
 				return "", err
 			}
 		}
@@ -445,31 +442,6 @@ func repositoryWorkspaceRoot(repo discovery.Repository) (string, error) {
 	return root, nil
 }
 
-func fingerprintPath(h hash.Hash, root, path string) error {
-	absoluteRoot, err := filepath.Abs(filepath.Clean(root))
-	if err != nil {
-		return err
-	}
-	absolutePath, err := filepath.Abs(filepath.Clean(path))
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(absoluteRoot, absolutePath)
-	if err != nil {
-		return err
-	}
-	rel, err = safeRelative(rel)
-	if err != nil {
-		return err
-	}
-	rootHandle, err := OpenPhysicalRoot(absoluteRoot)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rootHandle.Close() }()
-	return fingerprintRootPath(h, rootHandle, rel, rel)
-}
-
 func fingerprintRootPath(h hash.Hash, root *os.Root, relative, display string) error {
 	info, err := domain.PhysicalPathInfo(root, relative)
 	if err != nil {
@@ -482,7 +454,13 @@ func fingerprintRootPath(h hash.Hash, root *os.Root, relative, display string) e
 	}
 	_, _ = fmt.Fprintf(h, "path=%s mode=%s size=%d\n", display, info.Mode(), info.Size())
 	if info.IsDir() {
-		directory, err := root.OpenFile(relative, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		// 子ごとに全祖先を検査し直さず、同じ実体を開けた親から一成分ずつ辿る。
+		childRoot, err := root.OpenRoot(relative)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = childRoot.Close() }()
+		directory, err := childRoot.Open(".")
 		if err != nil {
 			return err
 		}
@@ -501,9 +479,8 @@ func fingerprintRootPath(h hash.Hash, root *os.Root, relative, display string) e
 		}
 		sort.Strings(entries)
 		for _, name := range entries {
-			child := filepath.Join(relative, name)
 			childDisplay := filepath.Join(display, name)
-			if err := fingerprintRootPath(h, root, child, childDisplay); err != nil {
+			if err := fingerprintRootPath(h, childRoot, name, childDisplay); err != nil {
 				return err
 			}
 		}
@@ -518,10 +495,20 @@ func fingerprintRootPath(h hash.Hash, root *os.Root, relative, display string) e
 		_ = file.Close()
 		return fmt.Errorf("fingerprint file %s changed while opening", display)
 	}
-	_, copyErr := io.Copy(h, file)
+	copyErr := hashFileContents(h, file)
 	closeErr := file.Close()
 	if copyErr != nil {
 		return copyErr
 	}
 	return closeErr
+}
+
+// os.File.WriteTo がファイルごとに作る読み取りバッファを、小さな include ファイル間で再利用する。
+var hashBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
+func hashFileContents(h hash.Hash, file *os.File) error {
+	buf := hashBuffers.Get().(*[32 * 1024]byte)
+	defer hashBuffers.Put(buf)
+	_, err := io.CopyBuffer(h, struct{ io.Reader }{file}, buf[:])
+	return err
 }
