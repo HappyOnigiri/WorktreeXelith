@@ -527,6 +527,39 @@ func TestRemovingSlotFreesStandbyRoomAndRemovalSchedulesReplenishment(t *testing
 	}
 }
 
+func TestRemovalDuringForgetDoesNotScheduleReplenishment(t *testing.T) {
+	t.Parallel()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	ctx := context.Background()
+	createReadyStandby(t, store, "forgotten")
+	if err := store.BeginWorkspaceForget(ctx, "/workspace", false); err != nil {
+		t.Fatalf("begin forget: %v", err)
+	}
+	remove, changed, err := store.ScheduleRemoval(ctx, "forgotten", "")
+	if err != nil || !changed || remove.Kind != "REMOVE" {
+		t.Fatalf("schedule removal job=%+v changed=%v err=%v", remove, changed, err)
+	}
+	claimed, err := store.ClaimJob(ctx, remove.ID, "forget")
+	if err != nil {
+		t.Fatalf("claim removal: %v", err)
+	}
+	replenish, err := store.FinishRemoval(ctx, "forgotten")
+	if err != nil {
+		t.Fatalf("finish removal: %v", err)
+	}
+	if replenish.ID != "" {
+		t.Fatalf("removal scheduled replenishment job=%+v while forgetting", replenish)
+	}
+	if err := store.FinishJob(ctx, claimed.ID, "forget", nil); err != nil {
+		t.Fatalf("finish remove job: %v", err)
+	}
+	var ensureJobs int
+	if err := store.db.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE kind='ENSURE_STANDBY' AND workspace_id='workspace' AND state IN ('PENDING','RUNNING')`).Scan(&ensureJobs); err != nil || ensureJobs != 0 {
+		t.Fatalf("active ENSURE_STANDBY jobs=%d err=%v, want none", ensureJobs, err)
+	}
+}
+
 func TestRemovalDuringCleanDoesNotScheduleReplenishment(t *testing.T) {
 	t.Parallel()
 	store := openTestStore(t)
