@@ -277,7 +277,7 @@ func TestValidateOwnershipReportsCancellationInsteadOfOwnershipFailure(t *testin
 	defer cancel()
 	reached := false
 	preparer.Git.SetBeforeRunAtHook(func(args []string) {
-		if reached || strings.Join(args, " ") != "rev-parse HEAD" {
+		if reached || strings.Join(args, " ") != "rev-parse --path-format=absolute --git-common-dir HEAD --symbolic-full-name HEAD" {
 			return
 		}
 		reached = true
@@ -319,5 +319,25 @@ func TestValidateTrackedCleanAllowsUntrackedSubmoduleContent(t *testing.T) {
 	}
 	if err := f.preparer.Prepare(context.Background(), f.repo, f.target, f.head, "slot"); err != nil {
 		t.Fatalf("prepare with untracked submodule content: %v", err)
+	}
+}
+
+func TestValidateGitIdentityRequiresDetachedHeadAtExpectedCommit(t *testing.T) {
+	t.Parallel()
+	_, repo, p, head, _ := prepareEdgesFixture(t)
+	directory, err := os.Open(string(repo.MainPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if err := p.validateGitIdentity(t.Context(), directory, repo, head); err == nil {
+		t.Fatal("attached HEAD with matching OID was accepted")
+	}
+	gitCommand(t, string(repo.MainPath), "checkout", "--detach", head)
+	if err := p.validateGitIdentity(t.Context(), directory, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.validateGitIdentity(t.Context(), directory, repo, strings.Repeat("0", 40)); err == nil {
+		t.Fatal("wrong detached OID was accepted")
 	}
 }
