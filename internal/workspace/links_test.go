@@ -363,3 +363,33 @@ func TestWorktreeLinksHandleGlobMatchEdges(t *testing.T) {
 		t.Fatalf("an existing entry at an expanded match must fail with a named collision: %v", err)
 	}
 }
+
+func TestIgnoredPathsMatchesIndividualChecks(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gitCommand(t, dir, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(dir, ".gitignore"), "*.local\n!keep.local\n")
+	writeTestFile(t, filepath.Join(dir, "tracked.local"), "tracked")
+	gitCommand(t, dir, "add", "-f", "tracked.local")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	runner := &gitx.Runner{}
+	for _, paths := range [][]string{
+		{"normal", "keep.local", "tracked.local"},
+		{"with space.local", "keep.local", "tracked.local", "line\nbreak.local", "normal"},
+	} {
+		got, err := ignoredPaths(t.Context(), runner, root, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			want, err := checkIgnored(t.Context(), runner, dir, path)
+			if err != nil || got[path] != want {
+				t.Fatalf("path=%q ignored=%v want=%v err=%v", path, got[path], want, err)
+			}
+		}
+	}
+}

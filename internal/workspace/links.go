@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/discovery"
@@ -193,6 +194,35 @@ func pruneLinkNotIgnoredAtDestination(ctx context.Context, runner *gitx.Runner, 
 		}
 	}
 	return true, nil
+}
+
+// ignoredPaths は配置する link を repository ごとに一括判定する。
+// 改行を含む path も区別できるよう、入力と出力の両方を NUL で区切る。
+func ignoredPaths(ctx context.Context, runner *gitx.Runner, root *os.Root, paths []string) (map[string]bool, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	directory, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer directory.Close()
+	input := []byte(strings.Join(paths, "\x00") + "\x00")
+	result, err := runner.RunAt(gitx.WithExpectedExitCodes(ctx, 1), directory, nil, input, "check-ignore", "--stdin", "-z")
+	if err != nil {
+		var gitErr *gitx.Error
+		if ctx.Err() == nil && errors.As(err, &gitErr) && gitErr.Result.ExitCode == 1 && result.Stderr == "" {
+			return nil, nil
+		}
+		return nil, err
+	}
+	ignored := make(map[string]bool, len(paths))
+	for path := range strings.SplitSeq(result.Stdout, "\x00") {
+		if path != "" {
+			ignored[path] = true
+		}
+	}
+	return ignored, nil
 }
 
 // checkIgnored は path 名で指定した worktree の ignore 規則を調べる。

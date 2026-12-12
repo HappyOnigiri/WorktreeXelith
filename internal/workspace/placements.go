@@ -55,21 +55,20 @@ func (p *Preparer) RepositoryPlacementsInTree(ctx context.Context, repo discover
 	if err != nil {
 		return nil, err
 	}
+	var paths []string
 	for _, link := range links {
-		if !link.present {
-			continue
+		if link.present && !tracked[filepath.Clean(link.relative)] {
+			paths = append(paths, link.relative)
 		}
-		if tracked[filepath.Clean(link.relative)] {
-			continue
+	}
+	ignored, err := ignoredPaths(ctx, p.Git, sourceRoot, paths)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if ignored[path] {
+			placements[path] = state.Placement{RepositoryID: string(repo.ID), RelativePath: path, Kind: "link", SourcePath: filepath.Join(mainPath, path)}
 		}
-		ignored, err := checkIgnored(ctx, p.Git, mainPath, link.relative)
-		if err != nil {
-			return nil, err
-		}
-		if !ignored {
-			continue
-		}
-		placements[link.relative] = state.Placement{RepositoryID: string(repo.ID), RelativePath: link.relative, Kind: "link", SourcePath: filepath.Join(mainPath, link.relative)}
 	}
 	return sortedPlacements(placements), verifyPinnedRepositoryPath(sourceRoot, mainPath)
 }
