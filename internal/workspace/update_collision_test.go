@@ -23,7 +23,7 @@ func validateCollisionCandidate(ctx context.Context, p *Preparer, repo discovery
 	if err != nil {
 		return err
 	}
-	return p.ValidateUpdateCandidate(ctx, repo, target, oldOID, tree, previous, desired)
+	return p.ValidateUpdateCandidate(ctx, repo, target, oldOID, newOID, previous, func(context.Context) (TreeLeaves, []state.Placement, error) { return tree, desired, nil })
 }
 
 // 予約前の衝突検査の判定を、untracked・ignoredの実体の種類と、新しいtrackedや配置との関係（同じpath・祖先・子孫）の組ごとに固定する。

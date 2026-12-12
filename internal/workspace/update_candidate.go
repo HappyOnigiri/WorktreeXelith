@@ -15,19 +15,26 @@ import (
 	"github.com/HappyOnigiri/WorktreeX/internal/state"
 )
 
-// ValidateUpdateCandidate は既知の更新不能条件をREADY slotの予約前に検査する。tree には配置計画と同じ要求OIDの列挙を渡す。
-// 所有権とtracked cleanを確かめてから、worktreeを読む検査を並列に走らせる。
-// `git status`はindexを書き換え得るため、worktreeを読む検査はその後に置く。
-func (p *Preparer) ValidateUpdateCandidate(ctx context.Context, repo discovery.Repository, target, oldOID string, tree TreeLeaves, previous, desired []state.Placement) error {
+// ValidateUpdateCandidate は source の配置計画・tree 差分と待機先の検証を並行して進める。
+// plan は待機先の index に触れない。index を更新し得る status の完了後に衝突を調べる。
+// 計画の失敗を先に返し、適合しない候補の所有権エラーで隔離しない。
+func (p *Preparer) ValidateUpdateCandidate(ctx context.Context, repo discovery.Repository, target, oldOID, newOID string, previous []state.Placement, plan func(context.Context) (TreeLeaves, []state.Placement, error)) error {
 	var diff updateTreeDiff
-	// 差分はsourceのobjectだけを読みworktreeのindexに触れないため、準備検査と並べて走らせる。
-	// 並び順が優先順位で、準備検査の失敗を差分の読み取り失敗より先に返す。
+	var tree TreeLeaves
+	var desired []state.Placement
 	if err := runChecksInOrder(ctx, []func(context.Context) error{
+		func(ctx context.Context) (err error) {
+			tree, desired, err = plan(ctx)
+			if err == nil && tree.OID != newOID {
+				return errors.New("placement plan does not match requested commit")
+			}
+			return err
+		},
 		func(ctx context.Context) error {
 			return p.timePhase(ctx, "candidate-ready", func() error { return p.ValidateReady(ctx, repo, target, oldOID) })
 		},
 		func(ctx context.Context) (err error) {
-			diff, err = p.readUpdateTreeDiff(ctx, repo, oldOID, tree.OID)
+			diff, err = p.readUpdateTreeDiff(ctx, repo, oldOID, newOID)
 			return err
 		},
 	}); err != nil {

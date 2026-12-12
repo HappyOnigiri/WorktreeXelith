@@ -531,3 +531,22 @@ func (p *Preparer) gitPaths(ctx context.Context, target string, args ...string) 
 	}
 	return out, nil
 }
+
+func TestValidateUpdateCandidatePrioritizesPlanFailure(t *testing.T) {
+	t.Parallel()
+	p := &Preparer{}
+	want := errors.New("source unavailable")
+	// 待機先も存在しないが、計画の失敗を所有権エラーに置き換えると誤って隔離される。
+	err := p.ValidateUpdateCandidate(t.Context(), discovery.Repository{}, "", "same", "same", nil, func(context.Context) (TreeLeaves, []state.Placement, error) {
+		return TreeLeaves{}, nil, want
+	})
+	if !errors.Is(err, want) {
+		t.Fatalf("got %v, want plan error", err)
+	}
+	err = p.ValidateUpdateCandidate(t.Context(), discovery.Repository{}, "", "same", "same", nil, func(context.Context) (TreeLeaves, []state.Placement, error) {
+		return TreeLeaves{OID: "other"}, nil, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "placement plan") {
+		t.Fatalf("wrong tree error = %v", err)
+	}
+}

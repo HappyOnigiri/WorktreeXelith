@@ -167,10 +167,10 @@ func (m *Manager) planStandbyUpdate(ctx context.Context, w discovery.Workspace, 
 	gitx.ParallelChecks(len(resolved), func(i int) {
 		c := &candidates[i]
 		requested := resolved[i]
-		c.err = m.fillStandbyUpdateInputs(ctx, c.inputs, cfg, preparer, slot.Generation, requested, c.stored)
-		if c.err == nil {
-			c.err = preparer.ValidateUpdateCandidate(ctx, requested.Repository, c.stored.WorktreePath, c.stored.BaseOID, c.inputs.tree, c.previous, c.inputs.planned)
-		}
+		c.err = preparer.ValidateUpdateCandidate(ctx, requested.Repository, c.stored.WorktreePath, c.stored.BaseOID, requested.OID, c.previous, func(ctx context.Context) (workspace.TreeLeaves, []state.Placement, error) {
+			err := m.fillStandbyUpdateInputs(ctx, c.inputs, cfg, preparer, slot.Generation, requested, c.stored)
+			return c.inputs.tree, c.inputs.planned, err
+		})
 	})
 	// 最初の不一致とエラーの優先順位を検査の完了順に依存させない。
 	plan := standbyUpdatePlan{repositories: repositories}
