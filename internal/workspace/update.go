@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -177,7 +178,11 @@ func (p *Preparer) UpdateFinishLocked(ctx context.Context, repo discovery.Reposi
 		}
 	}
 	if err := p.timePhase(ctx, "update-cow", func() error {
-		scope, err := p.updateCOWScope(ctx, repo, oldOID, newOID, previous, desired, rerunPrepare)
+		var scope *cowScope
+		var err error
+		if p.compactsWorktree(repo) {
+			scope, err = p.updateCOWScope(ctx, repo, oldOID, newOID, previous, desired, rerunPrepare)
+		}
 		if err != nil {
 			return err
 		}
@@ -201,14 +206,17 @@ func (p *Preparer) UpdateFinishLocked(ctx context.Context, repo discovery.Reposi
 // rerunPrepareはprepare commandを再実行したかで、再実行した回は集合の外にも一時ファイル名が作られ得るため、残骸の探索を全体へ戻す。
 func (p *Preparer) updateCOWScope(ctx context.Context, repo discovery.Repository, oldOID, newOID string, previous, desired []state.Placement, rerunPrepare bool) (*cowScope, error) {
 	// rename検出は報告を減らす方向にしか働かない（旧名が落ちる）ため切る。集合は多めに見積もる側へ倒す。
-	diff, err := p.Git.Run(ctx, string(repo.MainPath), "diff", "--name-only", "--no-renames", "-z", oldOID, newOID)
-	if err != nil {
-		return nil, err
-	}
 	rewritten := map[string]bool{}
-	for _, name := range strings.Split(diff.Stdout, "\x00") {
-		if name != "" {
-			rewritten[filepath.Clean(name)] = true
+	if oldOID != newOID {
+		diff, err := p.Git.Run(ctx, string(repo.MainPath), "diff", "--name-only", "--no-renames", "-z", oldOID, newOID)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, name := range strings.Split(diff.Stdout, "\x00") {
+			if name != "" {
+				rewritten[filepath.Clean(name)] = true
+			}
 		}
 	}
 	// 配置はignore対象に限るのでindexのentryとしては現れないが、集合の定義を「実際に触ったpath」へ揃えておく。
@@ -263,7 +271,6 @@ func (p *Preparer) validateUpdating(ctx context.Context, repo discovery.Reposito
 }
 
 // validateUpdatingOwnership は更新中のworktreeの所有権と、HEADが要求OIDのdetachedであることを確かめる。
-// detachedの確認はvalidateExistingWorktreeが`symbolic-ref`で行うので、ここで重ねない。
 func (p *Preparer) validateUpdatingOwnership(ctx context.Context, repo discovery.Repository, target, oid, slotID, identity string) error {
 	if err := p.validateExistingWorktree(ctx, repo, target, oid); err != nil {
 		return err
@@ -280,6 +287,29 @@ func ValidateRetainedLinks(root *os.Root, placements []state.Placement) error {
 }
 
 func validateRecordedPlacements(root *os.Root, placements []state.Placement) error {
+	// 大きな include のハッシュは独立に読める。小さな配置は直列で検査する。
+	const batch = 64
+	workers := min(4, (len(placements)+batch-1)/batch)
+	if workers <= 1 {
+		return validatePlacementRange(root, placements)
+	}
+	var wait sync.WaitGroup
+	errs := make([]error, workers)
+	for i := range workers {
+		wait.Go(func() {
+			errs[i] = validatePlacementRange(root, placements[i*len(placements)/workers:(i+1)*len(placements)/workers])
+		})
+	}
+	wait.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePlacementRange(root *os.Root, placements []state.Placement) error {
 	for _, placement := range placements {
 		info, err := root.Lstat(placement.RelativePath)
 		if err != nil {
@@ -314,6 +344,8 @@ func removeChangedPlacements(root *os.Root, previous, desired []state.Placement)
 	for _, placement := range desired {
 		wanted[placementKey(placement)] = placement
 	}
+	var directories []string
+	seen := map[string]bool{}
 	for _, old := range previous {
 		if next, ok := wanted[placementKey(old)]; ok && old.SameSource(next) {
 			continue
@@ -321,10 +353,6 @@ func removeChangedPlacements(root *os.Root, previous, desired []state.Placement)
 		if err := root.Remove(old.RelativePath); err != nil {
 			return fmt.Errorf("remove obsolete placement %s: %w", old.RelativePath, err)
 		}
-	}
-	var directories []string
-	seen := map[string]bool{}
-	for _, old := range previous {
 		for directory := filepath.Dir(old.RelativePath); directory != "." && directory != string(filepath.Separator); directory = filepath.Dir(directory) {
 			if !seen[directory] {
 				seen[directory] = true
@@ -346,10 +374,29 @@ func materializeChangedPlacements(root *os.Root, previous, desired []state.Place
 	for _, placement := range previous {
 		old[placementKey(placement)] = placement
 	}
+	// 同じディレクトリに並ぶコピーの mode を照合する間だけ、検証済みの親を保持する。
+	var parent *os.Root
+	var parentPath string
+	defer func() {
+		if parent != nil {
+			_ = parent.Close()
+		}
+	}()
 	for _, placement := range desired {
 		if prior, ok := old[placementKey(placement)]; ok && prior.SameSource(placement) {
 			if placement.Kind == "copy" {
-				if err := syncRootCopyMode(root, placement); err != nil {
+				dir := filepath.Dir(placement.SourcePath)
+				if parent == nil || parentPath != dir {
+					next, err := OpenPhysicalRoot(dir)
+					if err != nil {
+						return err
+					}
+					if parent != nil {
+						_ = parent.Close()
+					}
+					parent, parentPath = next, dir
+				}
+				if err := syncRootCopyMode(parent, root, placement); err != nil {
 					return err
 				}
 			}
@@ -392,12 +439,7 @@ func materializeChangedPlacements(root *os.Root, previous, desired []state.Place
 // syncRootCopyMode は内容と source path が同じ copy でも、source の permission mode が
 // 変わっていれば既存 destination へ反映する。OpenFile の作成 mode は既存 file に効かない
 // ため、同一 placement を再利用する更新経路だけ明示的に同期する。
-func syncRootCopyMode(destination *os.Root, placement state.Placement) error {
-	sourceRoot, err := OpenPhysicalRoot(filepath.Dir(placement.SourcePath))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = sourceRoot.Close() }()
+func syncRootCopyMode(sourceRoot, destination *os.Root, placement state.Placement) error {
 	sourceName := filepath.Base(placement.SourcePath)
 	sourceInfo, err := sourceRoot.Lstat(sourceName)
 	if err != nil {
