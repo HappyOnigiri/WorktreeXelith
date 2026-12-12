@@ -183,3 +183,34 @@ func TestRepositoryPlacementsExpandLinkGlobs(t *testing.T) {
 		t.Fatalf("link placements=%v want the removed match dropped", got)
 	}
 }
+
+func TestPlanRepositoryCopyPreservesNestedPaths(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		nested := filepath.Join(dir, "generated", name)
+		if err := os.MkdirAll(nested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(nested, "file"), name)
+	}
+	if err := os.Symlink("b", filepath.Join(dir, "generated", "link")); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	out := map[string]state.Placement{}
+	repo := discovery.Repository{MainPath: domain.CanonicalPath(dir)}
+	tracked := map[string]bool{"generated/a/file": true}
+	if err := (&Preparer{}).planRepositoryCopy(repo, tracked, root, "generated", "generated", out); err != nil {
+		t.Fatal(err)
+	}
+	const path = "generated/b/file"
+	got := out[path]
+	if len(out) != 1 || got.RelativePath != path || got.SourcePath != filepath.Join(dir, path) {
+		t.Fatalf("nested copy placements = %+v", out)
+	}
+}

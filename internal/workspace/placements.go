@@ -46,7 +46,7 @@ func (p *Preparer) RepositoryPlacementsInTree(ctx context.Context, repo discover
 		if err != nil {
 			return nil, err
 		}
-		if err := p.planRepositoryCopy(repo, tracked, sourceRoot, clean, placements); err != nil {
+		if err := p.planRepositoryCopy(repo, tracked, sourceRoot, clean, clean, placements); err != nil {
 			return nil, err
 		}
 	}
@@ -72,8 +72,8 @@ func (p *Preparer) RepositoryPlacementsInTree(ctx context.Context, repo discover
 	return sortedPlacements(placements), verifyPinnedRepositoryPath(sourceRoot, mainPath)
 }
 
-func (p *Preparer) planRepositoryCopy(repo discovery.Repository, tracked map[string]bool, sourceRoot *os.Root, relative string, out map[string]state.Placement) error {
-	info, err := sourceRoot.Lstat(relative)
+func (p *Preparer) planRepositoryCopy(repo discovery.Repository, tracked map[string]bool, sourceRoot *os.Root, name, relative string, out map[string]state.Placement) error {
+	info, err := sourceRoot.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -84,7 +84,13 @@ func (p *Preparer) planRepositoryCopy(repo discovery.Repository, tracked map[str
 		return nil
 	}
 	if info.IsDir() {
-		directory, err := sourceRoot.OpenFile(relative, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+		// 子ごとに祖先を開き直さず、物理ディレクトリを固定して直下の名前だけを渡す。
+		child, err := domain.OpenRootAt(sourceRoot, name)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = child.Close() }()
+		directory, err := child.Open(".")
 		if err != nil {
 			return err
 		}
@@ -98,7 +104,7 @@ func (p *Preparer) planRepositoryCopy(repo discovery.Repository, tracked map[str
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			if err := p.planRepositoryCopy(repo, tracked, sourceRoot, filepath.Join(relative, name), out); err != nil {
+			if err := p.planRepositoryCopy(repo, tracked, child, name, filepath.Join(relative, name), out); err != nil {
 				return err
 			}
 		}
@@ -110,7 +116,7 @@ func (p *Preparer) planRepositoryCopy(repo discovery.Repository, tracked map[str
 	if tracked[filepath.Clean(relative)] {
 		return nil
 	}
-	hash, err := hashRootFile(sourceRoot, relative)
+	hash, err := hashRootFile(sourceRoot, name)
 	if err != nil {
 		return err
 	}
