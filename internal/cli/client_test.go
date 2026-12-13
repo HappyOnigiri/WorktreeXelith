@@ -398,16 +398,14 @@ func TestRunAgentSupervisesChildAndReleasesLease(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	server := &rpc.Server{Socket: socket, Handler: handler}
 	done := make(chan error, 1)
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("RPC server: %v", err)
+		}
+	})
 	go func() { done <- server.Serve(ctx) }()
-	for deadline := time.Now().Add(time.Second); ; {
-		if _, err := os.Lstat(socket); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("RPC server did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForSocket(t, socket, done)
 	script := filepath.Join(temp, "agent")
 	result := filepath.Join(temp, "result")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$PWD\" \"$WX_SESSION_ID\" \"$$\" \"$(ps -o pgid= -p $$)\" > \"$1\"\n"), 0o700); err != nil {
@@ -439,10 +437,6 @@ func TestRunAgentSupervisesChildAndReleasesLease(t *testing.T) {
 		if !found {
 			t.Fatalf("methods=%v missing %s", methods, required)
 		}
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
 	}
 }
 
