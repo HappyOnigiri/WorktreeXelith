@@ -48,6 +48,8 @@ var catalogTexts = map[string]catalogText{
 	"storage.repo_dir_source":             {"Repository name source", "Chooses how repository directory names are derived inside slots.", "Affects placement names in newly prepared workspaces.", []string{"remote", "directory"}},
 	"storage.backup_generations":          {"Database backup generations", "Number of state database backup generations to retain.", "Changes the amount of retained management data.", nil},
 	"storage.backup_retention":            {"Database backup retention", "How long state database backups are retained.", "Shorter values collect old backups sooner.", nil},
+	"storage.usage_scan_interval":         {"Disk usage scan interval", "Interval between full scans of the worktree root for disk usage.", "Shorter values catch growth inside leased worktrees sooner and use more CPU.", nil},
+	"storage.usage_scan_concurrency":      {"Disk usage scan concurrency", "Number of directories a disk usage scan walks at the same time.", "Higher values finish a scan sooner and use more CPU at once.", nil},
 	"pool.warm_per_workspace":             {"Standby slot count", "READY slots maintained for each hot workspace.", "Zero disables automatic replenishment.", nil},
 	"pool.preparation_concurrency":        {"Preparation concurrency", "Maximum concurrent user-facing prepare, restore, and snapshot jobs.", "Higher values increase CPU and disk load.", nil},
 	"retention.hot_standby":               {"Standby retention", "How long an unused READY slot remains hot.", "Zero disables automatic replenishment.", nil},

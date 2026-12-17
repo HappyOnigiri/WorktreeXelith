@@ -142,6 +142,10 @@ type SystemStorage struct {
 	WorktreeRoot      string   `yaml:"worktree_root,omitempty"`
 	BackupGenerations int      `yaml:"backup_generations,omitempty"`
 	BackupRetention   Duration `yaml:"backup_retention,omitempty"`
+	// UsageScanInterval は root 全体の使用量 walk の周期で、reconcile の周期とは独立している。
+	UsageScanInterval Duration `yaml:"usage_scan_interval,omitempty"`
+	// UsageScanConcurrency は使用量の測定で同時に歩く directory の数である。
+	UsageScanConcurrency int `yaml:"usage_scan_concurrency,omitempty"`
 }
 
 // SystemPool は daemon 全体の worker 数である。
@@ -237,6 +241,9 @@ type Storage struct {
 	RepoDirSource     string   `yaml:"repo_dir_source,omitempty"`
 	BackupGenerations int      `yaml:"backup_generations,omitempty"`
 	BackupRetention   Duration `yaml:"backup_retention,omitempty"`
+	// UsageScanInterval と UsageScanConcurrency は SystemStorage の同名 field の flatten view である。
+	UsageScanInterval    Duration `yaml:"usage_scan_interval,omitempty"`
+	UsageScanConcurrency int      `yaml:"usage_scan_concurrency,omitempty"`
 }
 type Pool struct {
 	WarmPerWorkspace int `yaml:"warm_per_workspace,omitempty"`
@@ -469,6 +476,9 @@ const (
 	// MaxCOWMinSizeKiB は設定できる上限である。
 	// bytes 換算での桁溢れを防ぐためだけの上限で、これ以上は共有対象が無いのと変わらない。
 	MaxCOWMinSizeKiB = 1 << 20
+	// MaxUsageScanConcurrency は storage.usage_scan_concurrency の上限である。
+	// 使用量の測定は CPU 数を超えて重ねても速くならず、daemon が一度に使う CPU だけが増える。
+	MaxUsageScanConcurrency = 10
 )
 
 // COWMinShareSize は CoW 共有の下限を bytes で返す。0 は下限なしを表す。
@@ -502,6 +512,7 @@ func defaultsLegacy() Config {
 		Storage: Storage{
 			WorktreeRoot: "$HOME/wx", CopyMode: CopyModeAuto, COWMinSizeKiB: DefaultCOWMinSizeKiB,
 			RepoDirSource: RepoDirSourceRemote, BackupGenerations: 3, BackupRetention: Duration{168 * time.Hour},
+			UsageScanInterval: Duration{time.Hour}, UsageScanConcurrency: 1,
 		},
 		Pool:      Pool{WarmPerWorkspace: 2, PreparationConcurrency: 2},
 		Retention: Retention{Duration{168 * time.Hour}, Duration{time.Hour}, Duration{24 * time.Hour}, Duration{720 * time.Hour}, Duration{8760 * time.Hour}, Duration{168 * time.Hour}, Duration{168 * time.Hour}},
@@ -745,6 +756,12 @@ func validateStorage(s *Storage) error {
 	}
 	if s.BackupGenerations < 1 || s.BackupRetention.Duration < 0 {
 		return errors.New("storage backup_generations must be positive and backup_retention must not be negative")
+	}
+	if s.UsageScanInterval.Duration <= 0 {
+		return errors.New("storage.usage_scan_interval must be positive")
+	}
+	if s.UsageScanConcurrency < 1 || s.UsageScanConcurrency > MaxUsageScanConcurrency {
+		return fmt.Errorf("storage.usage_scan_concurrency must be between 1 and %d", MaxUsageScanConcurrency)
 	}
 	if s.RepoDirSource != RepoDirSourceRemote && s.RepoDirSource != RepoDirSourceDirectory {
 		return fmt.Errorf("storage.repo_dir_source must be %s or %s", RepoDirSourceRemote, RepoDirSourceDirectory)

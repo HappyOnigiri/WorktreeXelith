@@ -837,3 +837,33 @@ func TestStandbyUpdateSkipsPrepareWhenInputDoesNotChange(t *testing.T) {
 		t.Fatalf("update phases=%v, did not want update-prepare-command", phases)
 	}
 }
+
+// 準備を経ない warm 貸出でも、貸し出した slot をその場で測り直す。待機中の値のまま返却まで残さないためである。
+func TestReadyLeaseRemeasuresTheLentSlot(t *testing.T) {
+	t.Parallel()
+	f := newReuseStandbyFixtureWithWarmCount(t, 1, initGitRepo)
+	ctx := context.Background()
+	candidates, err := f.store.ReadySlots(ctx, string(f.workspace.ID))
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("ready candidates=%+v err=%v, want one slot", candidates, err)
+	}
+	// 準備完了の測定が貸出の後に載ると、貸出時の測定と区別できない。先に載り終えるのを待つ。
+	measuredAt := func() time.Time {
+		f.manager.mu.RLock()
+		defer f.manager.mu.RUnlock()
+		return f.manager.slotUsage[candidates[0].ID].measuredAt
+	}
+	waitUntil(t, 10*time.Second, func() bool { return !measuredAt().IsZero() })
+	requested := time.Now().UTC()
+	lease, err := f.manager.ResolveAndLease(ctx, f.repository, nil, "codex", os.Getpid(), leaseAttrs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Route != RouteReady {
+		t.Fatalf("lease=%+v, want the ready route", lease)
+	}
+	if lease.SessionID != candidates[0].ID {
+		t.Fatalf("lease=%+v, want the ready slot %s", lease, candidates[0].ID)
+	}
+	waitUntil(t, 10*time.Second, func() bool { return measuredAt().After(requested) })
+}

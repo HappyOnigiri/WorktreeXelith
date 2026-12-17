@@ -304,6 +304,8 @@ func legacyV2Key(key string) (scope, canonical string, ok bool) {
 		"storage.worktree_root":               "storage.worktree_root",
 		"storage.backup_generations":          "storage.backup_generations",
 		"storage.backup_retention":            "storage.backup_retention",
+		"storage.usage_scan_interval":         "storage.usage_scan_interval",
+		"storage.usage_scan_concurrency":      "storage.usage_scan_concurrency",
 		"pool.preparation_concurrency":        "pool.preparation_concurrency",
 		"retention.quarantined":               "retention.quarantined",
 		"retention.recovery_snapshot":         "retention.recovery_snapshot",

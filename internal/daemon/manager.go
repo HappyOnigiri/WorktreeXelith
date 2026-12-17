@@ -34,7 +34,9 @@ type Manager struct {
 	rootUsage      map[string]rootUsageSample
 	slotUsage      map[string]slotUsageSample
 	sharedFiles    map[string]workspace.SharedFileCache
-	rootError      string
+	// usageShares は slot と snapshot ごとに root 合計へ入っている量で、slot 単位の測定と削除が差分で合計を更新する基準である。
+	usageShares map[string]usageShare
+	rootError   string
 	// rootErrorKind は rootError の原因の種別で、doctor が対処を分けるために持つ。
 	// status の JSON は従来どおり本文だけを載せるため、ここには出さない。
 	rootErrorKind        string
@@ -73,10 +75,12 @@ type Manager struct {
 	jobQueue           *jobQueue
 	// slotLocks は同じ slot へ書く準備・復元・保存・削除を直列化する。
 	// prepare が common-directory lock を手放す区間の排他をこれが引き受けるため、全 Preparer と archive.Manager で共有する。
-	slotLocks         gitx.KeyedLocks
-	jobSeq            atomic.Uint64
-	lifecycleChecks   chan struct{}
-	reloads           chan struct{}
+	slotLocks       gitx.KeyedLocks
+	jobSeq          atomic.Uint64
+	lifecycleChecks chan struct{}
+	reloads         chan struct{}
+	// usageReloads は reload を使用量の周期 walk へ知らせる。reloads は maintainLifecycle が消費するため別に持つ。
+	usageReloads      chan struct{}
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
@@ -152,7 +156,7 @@ func newManager(cfg config.Config, store *state.Store, logger *slog.Logger, excl
 			prepareDetailDir = filepath.Join(filepath.Dir(logPath), "details")
 		}
 	}
-	m := &Manager{cfg: cfg, store: store, git: git, log: logger, started: started, prepareDetailDir: prepareDetailDir, lastReload: started, roots: map[string]bool{}, rootRefs: map[string]*managedRoot{}, retiredRefs: map[string][]*managedRoot{}, rootIdentities: map[string]string{}, rootIDs: map[string]string{}, rootUsage: map[string]rootUsageSample{}, slotUsage: map[string]slotUsageSample{}, sharedFiles: map[string]workspace.SharedFileCache{}, capacityCache: map[string]workspace.CapacityEstimate{}, leases: map[string]func(){}, activePrepares: map[string]*prepareTimer{}, jobQueue: newJobQueue(cfg.System.Pool.PreparationConcurrency), lifecycleChecks: make(chan struct{}, 1), reloads: make(chan struct{}, 1), ctx: managerCtx, cancel: managerCancel}
+	m := &Manager{cfg: cfg, store: store, git: git, log: logger, started: started, prepareDetailDir: prepareDetailDir, lastReload: started, roots: map[string]bool{}, rootRefs: map[string]*managedRoot{}, retiredRefs: map[string][]*managedRoot{}, rootIdentities: map[string]string{}, rootIDs: map[string]string{}, rootUsage: map[string]rootUsageSample{}, slotUsage: map[string]slotUsageSample{}, sharedFiles: map[string]workspace.SharedFileCache{}, usageShares: map[string]usageShare{}, capacityCache: map[string]workspace.CapacityEstimate{}, leases: map[string]func(){}, activePrepares: map[string]*prepareTimer{}, jobQueue: newJobQueue(cfg.System.Pool.PreparationConcurrency), lifecycleChecks: make(chan struct{}, 1), reloads: make(chan struct{}, 1), usageReloads: make(chan struct{}, 1), ctx: managerCtx, cancel: managerCancel}
 	m.rootCond = sync.NewCond(&m.mu)
 	m.watchExecutable(executable, executableErr)
 	if root, ownedRoot, err := ensureWorktreeRootDescriptor(cfg.WorktreeRoot()); err == nil {
@@ -176,10 +180,11 @@ func newManager(cfg config.Config, store *state.Store, logger *slog.Logger, excl
 // start は worker と周期処理を起動する。
 // 起動より前に書いたフィールドだけが背景処理から安全に読めるため、呼んだ後は設定を変えない。
 func (m *Manager) start() {
-	m.wg.Add(3)
+	m.wg.Add(4)
 	go func() { defer m.wg.Done(); m.dispatchJobs() }()
 	go func() { defer m.wg.Done(); m.maintainJobs() }()
 	go func() { defer m.wg.Done(); m.maintainLifecycle() }()
+	go func() { defer m.wg.Done(); m.maintainRootUsage() }()
 }
 
 func (m *Manager) Close() {

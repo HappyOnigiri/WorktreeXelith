@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -52,7 +54,7 @@ func TestUsageRootTreatsShortIDDirectoryAsAReservedNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	usageWrite(t, reserved, "file", "reserved content")
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +69,7 @@ func TestUsageChildOfRejectsARepositoryRegisteredForAnotherSlot(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root.Name(), "workspace", "foreign", "repo"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	scan := newUsageScan(context.Background(), nil, nil, nil)
+	scan := newUsageScan(context.Background(), nil, nil, nil, 1)
 	scan.repos["workspace/foreign/repo"] = usageRepository{slotID: "other", dirName: "repo", mainPath: mainPath}
 	dir, err := openUsageDirectory(root, "workspace/foreign")
 	if err != nil {
@@ -129,7 +131,7 @@ func TestMeasureRootUsageCountsSymlinksWithoutFollowingThem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +153,7 @@ func TestMeasureRootUsageIgnoresRepositoriesOfAnotherSlot(t *testing.T) {
 		{SlotID: "other", RelPath: "workspace/other", Repositories: map[string]string{"repo": mainPath}},
 	}
 
-	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +185,7 @@ func TestMeasureRootUsageAggregatesParallelDirectories(t *testing.T) {
 		}
 	}
 
-	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +214,7 @@ func TestMeasureRootUsageFailsOnUnreadableDirectories(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
 
-	if _, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil); err == nil {
+	if _, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1); err == nil {
 		t.Fatal("measurement succeeded despite an unreadable directory")
 	}
 }
@@ -230,7 +232,7 @@ func TestMeasureRootUsageComparesDirectoriesMissingFromTheSource(t *testing.T) {
 		t.Fatalf("the source unexpectedly has the directory: %v", err)
 	}
 
-	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +263,7 @@ func TestMeasureRootUsageCountsFileTargetsAsRegistered(t *testing.T) {
 		SlotID: "snapshot:session", RelPath: "_recovery/workspace-snapshots/registered.tar", File: true,
 	})
 
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +300,7 @@ func TestMeasureRootUsageIgnoresEntitiesOutsideTheReservedNamespaces(t *testing.
 	}
 	usageWrite(t, other, "file", "recovery scratch")
 
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +322,7 @@ func TestMeasureRootUsageReportsOnlyDeletableEntitiesAsUnmanaged(t *testing.T) {
 	// namespace 直下に置かれたファイルは列挙されないので数えない。
 	usageWrite(t, filepath.Join(root.Name(), "workspace"), "stray", "stray content")
 
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +350,90 @@ func TestMeasureSlotUsageRejectsFileTargets(t *testing.T) {
 	t.Parallel()
 	root, _, _ := usageRoots(t)
 	target := SlotUsageTarget{SlotID: "snapshot:session", RelPath: "_recovery/workspace-snapshots/a.tar", File: true}
-	if _, _, err := MeasureSlotUsage(context.Background(), root, target, nil); err == nil {
+	if _, _, err := MeasureSlotUsage(context.Background(), root, target, nil, 1); err == nil {
 		t.Fatal("a file target was accepted as a measurable slot")
+	}
+}
+
+// 並列度 N は「呼び出し元の goroutine + 枠 N-1 本」になる。枠を N 本にすると設定値 1 で 2 並列になり、黙って CPU を倍使う。
+func TestUsageGateCapacityLeavesTheCallerOutOfTheSlots(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ concurrency, want int }{
+		{concurrency: -1, want: 0},
+		{concurrency: 0, want: 0},
+		{concurrency: 1, want: 0},
+		{concurrency: 2, want: min(2, runtime.NumCPU()) - 1},
+		{concurrency: usageMaxWorkers + 5, want: min(usageMaxWorkers, runtime.NumCPU()) - 1},
+	} {
+		if got := usageGateCapacity(test.concurrency); got != test.want {
+			t.Errorf("usageGateCapacity(%d)=%d want %d", test.concurrency, got, test.want)
+		}
+	}
+}
+
+// 並列度 1 の走査は spawn の枠を持たず、子 directory を常に同じ goroutine で降りる。
+func TestUsageScanWithConcurrencyOneNeverStartsAWorker(t *testing.T) {
+	t.Parallel()
+	root, _, targets := usageRoots(t)
+	for _, dir := range []string{"a", "b", "c"} {
+		if err := os.MkdirAll(filepath.Join(root.Name(), "workspace", "slot", "repo", dir, "deeper"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		usageWrite(t, filepath.Join(root.Name(), "workspace", "slot", "repo", dir, "deeper"), "file", "content")
+	}
+	scan := newUsageScan(context.Background(), targets, testUsageNamespaces(), nil, 1)
+	select {
+	case scan.gate <- struct{}{}:
+		t.Fatal("a concurrency of 1 left a slot for a second worker")
+	default:
+	}
+	base, err := root.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan.measure(usageDirectory{name: ".", dir: base, scope: usageScopeRoot})
+	// worker を待ち合わせる finish の前でも、並列度 1 なら measure が戻った時点で全 directory を数え終えている。
+	scan.mu.Lock()
+	walked := scan.usage.Slots["slot"].Files
+	scan.mu.Unlock()
+	if walked != 3 {
+		t.Fatalf("files counted before finish=%d, want every directory walked by the caller", walked)
+	}
+	usage, _, err := scan.finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.Slots["slot"].Files != 3 {
+		t.Fatalf("slot usage=%+v, want the three nested files", usage.Slots["slot"])
+	}
+}
+
+// snapshot ファイル 1 個の単体測定は、root 全体の走査がその登録へ数える値と一致する。
+// 返却時の差分更新は前回の walk の寄与量との差を root 合計へ足すため、数え方がずれると合計が漂う。
+func TestMeasureUsageFileMatchesTheRootWalk(t *testing.T) {
+	t.Parallel()
+	root, _, targets := usageRoots(t)
+	snapshots := filepath.Join(root.Name(), "_recovery", "workspace-snapshots")
+	if err := os.MkdirAll(snapshots, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	usageWrite(t, snapshots, "registered.tar", "archive content")
+	relPath := "_recovery/workspace-snapshots/registered.tar"
+	targets = append(targets, SlotUsageTarget{SlotID: "snapshot:session", RelPath: relPath, File: true})
+	walked, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	measured, err := MeasureUsageFile(root, relPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(measured, walked.Slots["snapshot:session"]) {
+		t.Fatalf("file usage=%+v walk=%+v", measured, walked.Slots["snapshot:session"])
+	}
+	for _, invalid := range []string{".", "../escape", "_recovery/workspace-snapshots", "_recovery/workspace-snapshots/missing.tar"} {
+		if _, err := MeasureUsageFile(root, invalid); err == nil {
+			t.Errorf("MeasureUsageFile(%q) succeeded", invalid)
+		}
 	}
 }

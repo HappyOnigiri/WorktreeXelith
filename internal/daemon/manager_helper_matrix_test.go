@@ -46,11 +46,11 @@ func TestManagerRootOwnershipHelperMatrix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(slotRoot, "payload"), []byte("payload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	usage, _, err := manager.rootDirectoryUsage(t.Context(), root, nil, nil)
+	usage, _, err := manager.rootDirectoryUsage(t.Context(), root, nil, nil, 1)
 	if err != nil || usage.LogicalBytes != 0 || usage.AllocatedBytes != 0 || usage.UnmanagedBytes == 0 {
 		t.Fatalf("root usage bytes=%d allocated=%d err=%v", usage.LogicalBytes, usage.AllocatedBytes, err)
 	}
-	if _, _, err := manager.rootDirectoryUsage(t.Context(), filepath.Join(t.TempDir(), "unknown"), nil, nil); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := manager.rootDirectoryUsage(t.Context(), filepath.Join(t.TempDir(), "unknown"), nil, nil, 1); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unknown root usage error=%v", err)
 	}
 

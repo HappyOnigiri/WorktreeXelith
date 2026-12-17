@@ -76,7 +76,7 @@ func (m *Manager) Status(ctx context.Context) (map[string]any, error) {
 		MeasuredAt     string `json:"measured_at,omitempty"`
 		Error          string `json:"error,omitempty"`
 	}
-	// 使用量は lifecycle が測った値を返すだけにする。要求経路で walk すると root 配下の総ファイル数に比例して Status が遅くなる。
+	// 使用量は daemon が background で測った値を返すだけにする。要求経路で walk すると root 配下の総ファイル数に比例して Status が遅くなる。
 	rootStatuses := make([]rootStatus, 0, len(roots))
 	for root, active := range roots {
 		item := rootStatus{Path: root, Active: active, Measurement: rootUsagePendingMeasurement}
@@ -147,7 +147,7 @@ func diagnosticPath(path string, requiredType os.FileMode, requiredPerm os.FileM
 	return diag.DiagnosticPath(path, requiredType, requiredPerm)
 }
 
-// SlotView は slot 1 行に、lifecycle が測った使用量と、そこから決まるコピー方式を足したものである。
+// SlotView は slot 1 行に、daemon が background で測った使用量と、そこから決まるコピー方式を足したものである。
 // 測定前や測定できない platform では Measurement がそれを示し、Bytes 系は実際の使用量ではない。
 type SlotView struct {
 	state.SlotSummary

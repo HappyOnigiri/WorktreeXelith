@@ -17,6 +17,8 @@ system:
     worktree_root: $HOME/custom-wx
     backup_generations: 7
     backup_retention: 100h
+    usage_scan_interval: 3h
+    usage_scan_concurrency: 4
   pool:
     preparation_concurrency: 5
   retention:

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // SlotUsageTarget は 1 slot 分の測定対象である。
@@ -91,9 +93,10 @@ type usageRepository struct {
 // previous に前回の cache を渡すと slot と共有元の identity が変わっていないファイルの判定を再利用する。返す cache は今回 walk したファイルだけを含む。
 // root 直下は namespaces と登録済み対象の先頭成分、および slot を並べる short ID 形の directory へしか降りない。
 // 無関係な実体を walk しないことで、報告する使用量を `wx clear --unmanaged` が消せる範囲と一致させる。
+// concurrency は同時に歩く directory の数で、1 なら呼び出し元の goroutine だけで歩く。
 // commentlint:allow-long -- 共有判定の非破壊性と、降下範囲を絞る理由を呼び出し側へ 1 か所で示す
-func MeasureRootUsage(ctx context.Context, root *os.Root, targets []SlotUsageTarget, namespaces []UsageNamespace, previous SharedFileCache) (RootUsage, SharedFileCache, error) {
-	scan := newUsageScan(ctx, targets, namespaces, previous)
+func MeasureRootUsage(ctx context.Context, root *os.Root, targets []SlotUsageTarget, namespaces []UsageNamespace, previous SharedFileCache, concurrency int) (RootUsage, SharedFileCache, error) {
+	scan := newUsageScan(ctx, targets, namespaces, previous, concurrency)
 	base, err := root.Open(".")
 	if err != nil {
 		return RootUsage{Slots: map[string]SlotUsage{}}, nil, err
@@ -103,10 +106,10 @@ func MeasureRootUsage(ctx context.Context, root *os.Root, targets []SlotUsageTar
 }
 
 // MeasureSlotUsage は root 配下の slot 1 個だけを walk し、その slot の使用量と共有量を返す。
-// root 合計は求めないため、準備の終わった slot を root 全体の測定を待たずに反映する用途に限る。
-func MeasureSlotUsage(ctx context.Context, root *os.Root, target SlotUsageTarget, previous SharedFileCache) (SlotUsage, SharedFileCache, error) {
+// root 合計は求めないため、変化した slot を root 全体の測定を待たずに反映する用途に限る。concurrency は MeasureRootUsage と同じ意味である。
+func MeasureSlotUsage(ctx context.Context, root *os.Root, target SlotUsageTarget, previous SharedFileCache, concurrency int) (SlotUsage, SharedFileCache, error) {
 	relative := path.Clean(target.RelPath)
-	scan := newUsageScan(ctx, []SlotUsageTarget{target}, nil, previous)
+	scan := newUsageScan(ctx, []SlotUsageTarget{target}, nil, previous, concurrency)
 	slotID, measurable := scan.slots[relative]
 	if !measurable {
 		// ファイル 1 個の登録は directory として開けないため、部分測定の対象にしない。
@@ -120,6 +123,28 @@ func MeasureSlotUsage(ctx context.Context, root *os.Root, target SlotUsageTarget
 	scan.measure(usageDirectory{name: relative, dir: dir, slotID: slotID, scope: usageScopeTree})
 	usage, cache, err := scan.finish()
 	return usage.Slots[slotID], cache, err
+}
+
+// MeasureUsageFile はファイル 1 個で登録された対象（workspace snapshot）を fstatat 1 回で測る。
+// MeasureSlotUsage は directory を歩くためこの対象を測れない。数え方は root 全体の走査と同じで、共有判定は行わない。
+func MeasureUsageFile(root *os.Root, relPath string) (SlotUsage, error) {
+	relative := path.Clean(relPath)
+	if relative == "." || relative == "/" || strings.HasPrefix(relative, "..") {
+		return SlotUsage{}, fmt.Errorf("file %s is not under the root", relPath)
+	}
+	dir, err := openUsageDirectory(root, path.Dir(relative))
+	if err != nil {
+		return SlotUsage{}, err
+	}
+	defer func() { _ = dir.Close() }()
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), path.Base(relative), &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return SlotUsage{}, err
+	}
+	if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return SlotUsage{}, fmt.Errorf("file %s is a directory", relPath)
+	}
+	return registeredFileUsage(stat.Blocks*512, &stat), nil
 }
 
 // usagePrefixes は measure 用の prefix 表を組み、slot ごとの空 sample を用意する。

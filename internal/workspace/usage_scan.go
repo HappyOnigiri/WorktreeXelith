@@ -9,12 +9,12 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/domain"
 )
 
-// usageMaxWorkers は測定の並列度の上限である。
-// 費用の大半は openat・fstatat・fcntl の待ちなので、CPU 数まで重ねると実時間が縮む。
-const usageMaxWorkers = 10
+// usageMaxWorkers は測定の並列度の上限で、設定の検証を経ずに渡された値もここで抑える。
+const usageMaxWorkers = config.MaxUsageScanConcurrency
 
 // usageScope は directory 1 個が root 配下のどの層にあるかを表し、降下先と集計対象の entry を決める。
 // wx の予約 namespace の外へ降りないことと、列挙（`wx clear --unmanaged`）の対象と同じ実体だけを数えることをこの区別で担保する。
@@ -103,14 +103,22 @@ type usageScan struct {
 	failure error
 }
 
-func newUsageScan(ctx context.Context, targets []SlotUsageTarget, namespaces []UsageNamespace, previous SharedFileCache) *usageScan {
+func newUsageScan(ctx context.Context, targets []SlotUsageTarget, namespaces []UsageNamespace, previous SharedFileCache, concurrency int) *usageScan {
 	usage := RootUsage{Slots: map[string]SlotUsage{}}
 	slots, files, repos := usagePrefixes(targets, usage.Slots)
 	return &usageScan{
 		ctx: ctx, previous: previous, slots: slots, files: files, entries: usageEntryScopes(targets, namespaces), repos: repos,
-		gate:  make(chan struct{}, min(runtime.NumCPU(), usageMaxWorkers)),
+		gate:  make(chan struct{}, usageGateCapacity(concurrency)),
 		usage: usage, cache: SharedFileCache{},
 	}
+}
+
+// usageGateCapacity は並列度を spawn の枠数へ換算する。
+// 先頭 directory は呼び出し元の goroutine が枠を使わずに歩くため、並列度 N の枠は N-1 本で、並列度 1 は枠 0（常に同じ goroutine で降りる）になる。
+// 1 未満は 1 に丸め、上限は usageMaxWorkers と CPU 数で抑える。
+// commentlint:allow-long -- 枠数と並列度が 1 ずれる理由を、取り違えやすい換算の直前に示す
+func usageGateCapacity(concurrency int) int {
+	return min(max(concurrency, 1), usageMaxWorkers, runtime.NumCPU()) - 1
 }
 
 // finish は spawn した worker を待ち合わせ、集計と cache を返す。
@@ -234,13 +242,19 @@ func usageFileCanCompare(task usageDirectory, regular bool, size int64, availabl
 // countRegisteredFile はファイル 1 個で登録された対象を、その登録の slot と root 合計へ足す。
 // 共有元を持たない archive なので CoW の比較は行わず、Compared にも数えない。
 func (s *usageScan) countRegisteredFile(totals *usageDirectoryTotals, slotID string, allocated int64, stat *unix.Stat_t) {
+	sample := registeredFileUsage(allocated, stat)
+	totals.allocated += sample.AllocatedBytes
+	totals.logical += sample.LogicalBytes
+	totals.files = append(totals.files, usageFileSample{slotID: slotID, usage: sample})
+}
+
+// registeredFileUsage はファイル 1 個で登録された対象の使用量を、root 全体の走査と単体の測定で同じ数え方に揃える。
+func registeredFileUsage(allocated int64, stat *unix.Stat_t) SlotUsage {
 	sample := SlotUsage{Files: 1, AllocatedBytes: allocated}
-	totals.allocated += allocated
 	if stat.Mode&unix.S_IFMT == unix.S_IFREG {
 		sample.LogicalBytes = stat.Size
-		totals.logical += stat.Size
 	}
-	totals.files = append(totals.files, usageFileSample{slotID: slotID, usage: sample})
+	return sample
 }
 
 // childScope は子 directory へ降りてよいかと、降りた先の層を返す。
