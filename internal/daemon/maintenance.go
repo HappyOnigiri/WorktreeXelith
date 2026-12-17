@@ -73,8 +73,7 @@ func (m *Manager) maintainJobs() {
 }
 
 func (m *Manager) maintainLifecycle() {
-	// 起動直後の Status を pending のままにしないため、重い reconcile より先に一度測る。
-	m.measureRootUsage(m.ctx)
+	// 使用量の walk は maintainRootUsage が reconcile と独立した周期で走らせる。
 	m.resumeCleanRuns(m.ctx)
 	m.reconcileStandbyReplenishments(m.ctx)
 	m.reconcileArtifacts(m.ctx)
@@ -84,7 +83,6 @@ func (m *Manager) maintainLifecycle() {
 	m.maybeCheckUpdate(m.ctx)
 	m.maybeApplyUpdate(m.ctx)
 	m.runMaintenance()
-	m.measureRootUsage(m.ctx)
 	for {
 		interval := maintenanceInterval(m.Config().System.Discovery.ReconcileInterval.Duration)
 		timer := time.NewTimer(interval)
@@ -105,7 +103,6 @@ func (m *Manager) maintainLifecycle() {
 			m.maybeCheckUpdate(m.ctx)
 			m.maybeApplyUpdate(m.ctx)
 			m.runMaintenance()
-			m.measureRootUsage(m.ctx)
 		}
 	}
 }
@@ -466,7 +463,9 @@ func (m *Manager) removeForgottenWorkspaceSnapshot(snapshot state.WorkspaceSnaps
 	defer func() { _ = ownerHandle.Close() }()
 	if err := removeRegisteredSnapshot(ownerHandle, snapshot.RelPath); err != nil {
 		m.log.Warn("forget left a workspace snapshot behind", "session_id", snapshot.SessionID, "path", snapshot.ArchivePath, "error", err)
+		return
 	}
+	m.forgetSlotUsage(snapshotUsageKey(snapshot.SessionID))
 }
 
 // forgetRoot は forget 対象にする登録済み root path を決める。

@@ -41,7 +41,7 @@ func DefaultsV2() Config {
 		v2Explicit: true,
 		System: SystemConfig{
 			Language:  legacy.Language,
-			Storage:   SystemStorage{WorktreeRoot: legacy.Storage.WorktreeRoot, BackupGenerations: legacy.Storage.BackupGenerations, BackupRetention: legacy.Storage.BackupRetention},
+			Storage:   SystemStorage{WorktreeRoot: legacy.Storage.WorktreeRoot, BackupGenerations: legacy.Storage.BackupGenerations, BackupRetention: legacy.Storage.BackupRetention, UsageScanInterval: legacy.Storage.UsageScanInterval, UsageScanConcurrency: legacy.Storage.UsageScanConcurrency},
 			Pool:      SystemPool{PreparationConcurrency: legacy.Pool.PreparationConcurrency},
 			Retention: SystemRetention{Quarantined: legacy.Retention.Quarantined, RecoverySnapshot: legacy.Retention.RecoverySnapshot, ExpiredSessionTombstone: legacy.Retention.ExpiredSessionTombstone, FailedJob: legacy.Retention.FailedJob, EventLog: legacy.Retention.EventLog},
 			Discovery: SystemDiscovery{MaxEntries: legacy.Discovery.MaxEntries, Timeout: legacy.Discovery.Timeout, ReconcileInterval: legacy.Discovery.ReconcileInterval},
@@ -98,7 +98,7 @@ func withLegacyAdapter(c Config) Config {
 	systemStorage := reflect.ValueOf(&c.System.Storage).Elem()
 	builtinStorage := reflect.ValueOf(builtin.System.Storage)
 	legacyStorage := reflect.ValueOf(old.Storage)
-	for _, name := range []string{"WorktreeRoot", "BackupGenerations", "BackupRetention"} {
+	for _, name := range []string{"WorktreeRoot", "BackupGenerations", "BackupRetention", "UsageScanInterval", "UsageScanConcurrency"} {
 		set(systemStorage.FieldByName(name), builtinStorage.FieldByName(name), legacyStorage.FieldByName(name))
 	}
 	systemPool := reflect.ValueOf(&c.System.Pool).Elem()
@@ -327,6 +327,12 @@ func overlaySystem(dst *SystemConfig, src SystemConfig, raw Config) {
 	if raw.has("system.storage.backup_retention", src.Storage.BackupRetention.Duration != 0) {
 		dst.Storage.BackupRetention = src.Storage.BackupRetention
 	}
+	if raw.has("system.storage.usage_scan_interval", src.Storage.UsageScanInterval.Duration != 0) {
+		dst.Storage.UsageScanInterval = src.Storage.UsageScanInterval
+	}
+	if raw.has("system.storage.usage_scan_concurrency", src.Storage.UsageScanConcurrency != 0) {
+		dst.Storage.UsageScanConcurrency = src.Storage.UsageScanConcurrency
+	}
 	if raw.has("system.pool.preparation_concurrency", src.Pool.PreparationConcurrency != 0) {
 		dst.Pool.PreparationConcurrency = src.Pool.PreparationConcurrency
 	}
@@ -480,6 +486,7 @@ func flattenV2(c *Config) {
 	c.Worktree.Undefined, c.Worktree.ReuseStandby, c.Worktree.FetchDefaultBranch = w.Worktree, derefBool(w.ReuseStandby), derefBool(w.FetchDefaultBranch)
 	c.Worktree.Submodules = derefBool(r.Submodules)
 	c.Storage.WorktreeRoot, c.Storage.BackupGenerations, c.Storage.BackupRetention = s.Storage.WorktreeRoot, s.Storage.BackupGenerations, s.Storage.BackupRetention
+	c.Storage.UsageScanInterval, c.Storage.UsageScanConcurrency = s.Storage.UsageScanInterval, s.Storage.UsageScanConcurrency
 	c.Storage.CopyMode, c.Storage.COWMinSizeKiB, c.Storage.RepoDirSource = r.Storage.CopyMode, derefInt(r.COWMinSizeKiB), r.DirSource
 	c.Pool.WarmPerWorkspace, c.Pool.PreparationConcurrency = derefInt(w.WarmCount), s.Pool.PreparationConcurrency
 	c.Retention.HotStandby, c.Retention.EndedWorktree = derefDuration(w.Retention.HotStandby), derefDuration(w.Retention.EndedWorktree)

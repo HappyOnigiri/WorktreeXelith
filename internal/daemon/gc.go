@@ -447,6 +447,8 @@ func (m *Manager) expireWorkspaceSnapshot(ctx context.Context, sessionID string,
 		if err := removeRegisteredSnapshot(rootSnapshotOwnerHandle, rootSnapshot.RelPath); err != nil {
 			progress.addFailed("workspace snapshot "+sessionID, "workspace snapshot archive could not be deleted", err)
 			ok = false
+		} else {
+			m.forgetSlotUsage(snapshotUsageKey(sessionID))
 		}
 	}
 	if ok {

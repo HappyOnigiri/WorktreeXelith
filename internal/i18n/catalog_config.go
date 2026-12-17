@@ -46,9 +46,15 @@ var configCatalog = map[string]Entry{
 	"config.storage.backup_generations.description": {EN: "How many generations of the state database backup wx keeps. The database records which worktrees are lent out and what has been saved.", JA: "状態データベースのバックアップを何世代残すかです。このデータベースには、貸出中の worktree と保存済みの作業が記録されています。"},
 	"config.storage.backup_generations.impact":      {EN: "More generations use more disk but reach further back when a database has to be restored.", JA: "多いほどディスクを使いますが、復元できる範囲は古くまで広がります。"},
 
-	"config.storage.backup_retention.name":        {EN: "How long backups are kept", JA: "バックアップの保持期間"},
-	"config.storage.backup_retention.description": {EN: "How long a state database backup is kept before the routine cleanup deletes it.", JA: "状態データベースのバックアップを、定期的な後片付けが削除するまでどれだけ保持するかです。"},
-	"config.storage.backup_retention.impact":      {EN: "A shorter period frees disk sooner and shortens the window for restoring an old database.", JA: "短くするとディスクは早く空きますが、古いデータベースへ戻せる期間も短くなります。"},
+	"config.storage.backup_retention.name":              {EN: "How long backups are kept", JA: "バックアップの保持期間"},
+	"config.storage.backup_retention.description":       {EN: "How long a state database backup is kept before the routine cleanup deletes it.", JA: "状態データベースのバックアップを、定期的な後片付けが削除するまでどれだけ保持するかです。"},
+	"config.storage.backup_retention.impact":            {EN: "A shorter period frees disk sooner and shortens the window for restoring an old database.", JA: "短くするとディスクは早く空きますが、古いデータベースへ戻せる期間も短くなります。"},
+	"config.storage.usage_scan_interval.name":           {EN: "How often disk usage is fully rescanned", JA: "ディスク使用量を全体で測り直す間隔"},
+	"config.storage.usage_scan_interval.description":    {EN: "How often the daemon walks the whole worktree folder to recount the disk usage shown by wx status and wx slots. Creating, lending, returning and deleting a worktree update the figures right away without this scan.", JA: "wx status と wx slots に出すディスク使用量を数え直すため、daemon が worktree の置き場全体を歩く間隔です。worktree の作成・貸出・返却・削除では、この走査を待たずにその分だけ数値を更新します。"},
+	"config.storage.usage_scan_interval.impact":         {EN: "A shorter interval shows growth inside a lent worktree, such as installed dependencies, sooner, and uses more CPU.", JA: "短くすると、貸出中の worktree で増えた分（依存のインストールなど）が早く反映されますが、CPU を多く使います。"},
+	"config.storage.usage_scan_concurrency.name":        {EN: "Disk usage scan parallelism", JA: "ディスク使用量の測定の並列度"},
+	"config.storage.usage_scan_concurrency.description": {EN: "How many folders the daemon reads at the same time while counting disk usage. Values above the number of CPU cores have no further effect.", JA: "ディスク使用量を数えるとき、daemon が同時に読むフォルダの数です。CPU のコア数より大きくしても効果は増えません。"},
+	"config.storage.usage_scan_concurrency.impact":      {EN: "A higher value finishes a scan sooner but uses more CPU at once.", JA: "大きくすると走査は早く終わりますが、一度に使う CPU が増えます。"},
 
 	"config.pool.warm_per_workspace.name":        {EN: "Standby worktrees per workspace", JA: "workspace ごとの standby worktree 数"},
 	"config.pool.warm_per_workspace.description": {EN: "How many prepared worktrees wx keeps waiting for each workspace that uses the hot policy, so that a launch does not have to wait for preparation.", JA: "hot 方針の workspace ごとに、準備済みの worktree をいくつ待機させておくかです。起動時に準備を待たずに済むようにするためのものです。"},

@@ -65,6 +65,8 @@ func (m *Manager) leaseMatchingReady(ctx context.Context, w discovery.Workspace,
 		return Lease{}, false, err
 	}
 	m.handleNormalSessionSuccess(ctx, w, job, replenished)
+	// 準備を経ない貸出でも、待機中に測った値から変わった分を周期 walk を待たずに反映する。
+	m.scheduleSlotUsageMeasurement(ready.ID)
 	return m.withReadiness(Lease{SessionID: session.ID, Token: token, Path: leasePathValue, RootIdentity: rootIdentity, SourceWorkspace: string(w.Root), Ready: true, RepositoryDirs: leaseRepositoryDirs(ready.Path, leasePathValue, repositories), Route: RouteReady}, w), true, nil
 }
 

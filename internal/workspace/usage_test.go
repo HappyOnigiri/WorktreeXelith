@@ -78,7 +78,7 @@ func TestMeasureRootUsageAttributesFilesToSlots(t *testing.T) {
 	// root 直下の無関係な実体は列挙も削除もできないので、どちらの数字にも入れない。
 	usageWrite(t, root.Name(), "outside", "outside content")
 
-	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestMeasureRootUsageDoesNotCompareEmptyRepositoryFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mainPath, "empty"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, cache, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestMeasureSlotUsageWalksOnlyThatSlot(t *testing.T) {
 	// slot の外を走査していれば、この実体が Files に混ざって検出できる。
 	usageWrite(t, root.Name(), "outside", "outside content")
 
-	slot, cache, err := MeasureSlotUsage(context.Background(), root, targets[0], nil)
+	slot, cache, err := MeasureSlotUsage(context.Background(), root, targets[0], nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestMeasureSlotUsageFailsWhenTheSlotIsGone(t *testing.T) {
 	t.Parallel()
 	root, _, _ := usageRoots(t)
 	target := SlotUsageTarget{SlotID: "slot", RelPath: "workspace/removed"}
-	if _, _, err := MeasureSlotUsage(context.Background(), root, target, nil); err == nil {
+	if _, _, err := MeasureSlotUsage(context.Background(), root, target, nil, 1); err == nil {
 		t.Fatal("measuring a missing slot succeeded")
 	}
 }
@@ -175,7 +175,7 @@ func TestMeasureRootUsageStopsOnCanceledContext(t *testing.T) {
 	usageWrite(t, filepath.Join(root.Name(), "workspace", "slot", "repo"), "file", "content")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := MeasureRootUsage(ctx, root, targets, testUsageNamespaces(), nil); err == nil {
+	if _, _, err := MeasureRootUsage(ctx, root, targets, testUsageNamespaces(), nil, 1); err == nil {
 		t.Fatal("canceled measurement succeeded")
 	}
 }
@@ -189,7 +189,7 @@ func TestMeasureRootUsageIgnoresUnusableTargets(t *testing.T) {
 		{SlotID: "escaping", RelPath: ".."},
 		{SlotID: "slot", RelPath: "workspace/slot", Repositories: map[string]string{"": mainPath, "repo": ""}},
 	}
-	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil)
+	usage, _, err := MeasureRootUsage(context.Background(), root, targets, testUsageNamespaces(), nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

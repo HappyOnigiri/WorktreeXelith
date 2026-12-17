@@ -136,6 +136,10 @@ func (m *Manager) reloadConfig(runGC bool) error {
 	case m.reloads <- struct{}{}:
 	default:
 	}
+	select {
+	case m.usageReloads <- struct{}{}:
+	default:
+	}
 	if runGC {
 		// 設定が変わったときだけ再探索と GC を要求する。要求先は定期保守と同じ経路で、重複した一巡にはならない。
 		m.startBackground(m.runMaintenance)

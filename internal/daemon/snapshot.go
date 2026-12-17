@@ -204,8 +204,9 @@ func (m *Manager) snapshotSession(ctx context.Context, s state.Session) error {
 	if err := m.store.MarkArchived(ctx, s.ID, s.SlotID, state.FormatTime(expiry)); err != nil {
 		return err
 	}
-	// snapshot は管理対象の使用量を増やすため、周期測定を待たずに Disk へ反映する。
-	m.remeasureRootUsage()
+	// 返却までに slot で増えた分と保存した snapshot を、周期 walk を待たずに Disk へ反映する。
+	// workspace snapshot を持たない session では snapshot 側の測定が登録を引くだけで終わる。
+	m.scheduleReturnUsageMeasurement(s.SlotID, s.ID)
 	return nil
 }
 

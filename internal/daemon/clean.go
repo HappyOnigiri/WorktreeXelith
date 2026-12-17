@@ -316,9 +316,8 @@ func (m *Manager) driveClean(runID string) {
 			m.log.Info("clean finished", "run_id", runID)
 			// 補充再開は run が閉じた後にしか置けない。RUNNING の間は assertNoActiveClean が停止解除を断るためである。
 			m.runCleanReplenish(m.ctx, runID, false)
-			// 削除分は forgetSlotUsage が引くが、保存で増えた snapshot や隔離で残った実体は測り直さないと合わない。
-			// run を閉じた後に background で測るので、`wx clear` の応答は walk を待たない。
-			m.remeasureRootUsage()
+			// 削除分は forgetSlotUsage が引き、保存で増えた snapshot は各返却の測定が足すので、ここでは root 全体を歩かない。
+			// 隔離で残った実体のように slot 単位で追えない分は、次の周期 walk で合わせる。
 			return
 		}
 		select {

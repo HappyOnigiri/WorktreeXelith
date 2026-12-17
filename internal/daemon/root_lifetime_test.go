@@ -542,7 +542,7 @@ func TestRootStatusMeasuresCurrentRegisteredRootPath(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(snapshots, "replacement.tar"), []byte("replacement"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if usage, _, err := manager.rootDirectoryUsage(t.Context(), root, nil, nil); err != nil || usage.AllocatedBytes != 0 || usage.UnmanagedBytes == 0 {
+	if usage, _, err := manager.rootDirectoryUsage(t.Context(), root, nil, nil, 1); err != nil || usage.AllocatedBytes != 0 || usage.UnmanagedBytes == 0 {
 		t.Fatalf("replacement usage=%+v err=%v", usage, err)
 	}
 }

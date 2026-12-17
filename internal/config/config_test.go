@@ -148,6 +148,9 @@ func TestValidateRejectsEachPolicyClass(t *testing.T) {
 	tests := []Config{
 		func() Config { c := valid; c.Storage.WorktreeRoot = "relative"; return c }(),
 		func() Config { c := valid; c.Storage.BackupGenerations = 0; return c }(),
+		func() Config { c := valid; c.Storage.UsageScanInterval.Duration = 0; return c }(),
+		func() Config { c := valid; c.Storage.UsageScanConcurrency = 0; return c }(),
+		func() Config { c := valid; c.Storage.UsageScanConcurrency = MaxUsageScanConcurrency + 1; return c }(),
 		func() Config { c := valid; c.Pool.WarmPerWorkspace = -1; return c }(),
 		func() Config { c := valid; c.Retention.HotStandby.Duration = -1; return c }(),
 		func() Config {
@@ -617,5 +620,16 @@ func TestConfigVersionTwoRejectsATopLevelUpdateSection(t *testing.T) {
 	}
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "update") {
 		t.Fatalf("load error=%v, want the legacy update section refused", err)
+	}
+}
+
+// 使用量の全体 walk は既定で 1 時間に 1 回、並列度 1 で走る。v2 の正本と flatten view の両方に同じ既定値が入る。
+func TestDefaultsScanUsageHourlyWithOneWorker(t *testing.T) {
+	cfg := Defaults()
+	if cfg.System.Storage.UsageScanInterval.Duration != time.Hour || cfg.System.Storage.UsageScanConcurrency != 1 {
+		t.Fatalf("system storage=%+v", cfg.System.Storage)
+	}
+	if cfg.Storage.UsageScanInterval.Duration != time.Hour || cfg.Storage.UsageScanConcurrency != 1 {
+		t.Fatalf("flattened storage=%+v", cfg.Storage)
 	}
 }

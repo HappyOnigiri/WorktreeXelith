@@ -46,7 +46,7 @@ func (m *Manager) removeSlotJob(ctx context.Context, job state.Job) error {
 	if err != nil {
 		return err
 	}
-	m.forgetSlotUsage(slot.ID, root)
+	m.forgetSlotUsage(slot.ID)
 	if replenish.ID == "" {
 		return nil
 	}
@@ -96,7 +96,12 @@ func (m *Manager) removeColdRepositoryJob(ctx context.Context, job state.Job) er
 		return err
 	}
 	// 待機枠の再利用に備え、repository の回収では slot directory を残す。
-	return m.store.FinishColdRepositoryRemoval(ctx, slot.ID, job.RepositoryID)
+	if err := m.store.FinishColdRepositoryRemoval(ctx, slot.ID, job.RepositoryID); err != nil {
+		return err
+	}
+	// slot は残るので寄与量を引くのではなく、縮んだ slot を測り直して差分で合計へ反映する。
+	m.scheduleSlotUsageMeasurement(slot.ID)
+	return nil
 }
 
 func (m *Manager) quarantineOwnershipFailure(slotID string, from []string, runErr error) {
