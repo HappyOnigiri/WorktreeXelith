@@ -81,6 +81,7 @@ func planCleanTargets(candidates []state.CleanCandidate, workspaceID string, all
 		target := state.CleanTarget{
 			SlotID: candidate.SlotID, WorkspaceID: candidate.WorkspaceID,
 			SessionID: candidate.SessionID, Path: candidate.Path, State: cleanTargetPending,
+			AcceptedQuarantined: candidate.SlotState == "QUARANTINED",
 		}
 		switch {
 		case !discard && candidate.UnsavedSubmodules > 0:
@@ -463,6 +464,10 @@ func (m *Manager) advancePending(ctx context.Context, run state.CleanRun, target
 			m.moveCleanTarget(ctx, run.ID, target, cleanTargetRemoving, "")
 			return
 		}
+	case slot.State == "QUARANTINED" && target.SessionID != "" && !target.AcceptedQuarantined:
+		// 受付後の隔離は、この clear が待っていた保存の失敗を含む。保存してから消す契約なので、作業を残して閉じる。
+		m.moveCleanTarget(ctx, run.ID, target, cleanTargetQuarantined, "slot was quarantined while clear was running, so its work may not be saved; copy what you need, then rerun wx clear to delete it")
+		return
 	case slot.State == "QUARANTINED":
 		pid, pidErr := m.slotAgentProcess(ctx, slot.ID)
 		if pidErr != nil {

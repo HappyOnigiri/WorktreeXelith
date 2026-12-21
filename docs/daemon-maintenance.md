@@ -119,6 +119,7 @@ jobはsessionを持たないため待機用準備の実行枠で走り、利用�
 `Manager.driveClean`はbackgroundで既存ジョブを監視し、workerを占有したまま別ジョブを待たない。
 削除は通常の`Release`→`SNAPSHOT`→`ScheduleRemoval`→`REMOVE`へ載せる。
 隔離slotはmodeによらず`ScheduleQuarantinedRemoval`へ載せる。
+ただし受付後に隔離された貸出のslotは、待っていた保存が失敗した可能性があるため、`--discard`無しでは削除せず隔離として閉じる。
 `--discard`は保存を省略して削除を予約し、modeに永続化して再起動後も維持する。
 使用中のdetached lease（`wx new`）も、返却と同じtransactionでSNAPSHOTを積まずREMOVEへ載せ、保存待ちを経ずに削除待ちへ進める。
 実行中runへ合流できるのは、modeと対象範囲がどちらも同じ再実行だけとする。

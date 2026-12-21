@@ -56,6 +56,8 @@ type CleanTarget struct {
 	State             string `json:"state"`
 	Reason            string `json:"reason,omitempty"`
 	TerminateDeadline string `json:"terminate_deadline,omitempty"`
+	// AcceptedQuarantined は受付時点で slot が隔離済みだったかで、受付後の保存失敗による隔離と区別するために使う。
+	AcceptedQuarantined bool `json:"-"`
 }
 
 // CleanRun は受付済みの clean 1 件を表す。
@@ -160,8 +162,8 @@ func (s *Store) BeginCleanRun(ctx context.Context, run CleanRun, targets []Clean
 		return "", false, err
 	}
 	for _, target := range targets {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO clean_targets(run_id,slot_id,workspace_id,session_id,path,state,reason,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-			id, target.SlotID, target.WorkspaceID, target.SessionID, target.Path, target.State, target.Reason, t); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO clean_targets(run_id,slot_id,workspace_id,session_id,path,state,reason,accepted_quarantined,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			id, target.SlotID, target.WorkspaceID, target.SessionID, target.Path, target.State, target.Reason, target.AcceptedQuarantined, t); err != nil {
 			return "", false, err
 		}
 	}
@@ -188,7 +190,7 @@ func (s *Store) CleanRunByID(ctx context.Context, id string) (CleanRun, []CleanT
 
 // CleanTargets は run の対象を slot ID 順に返す。
 func (s *Store) CleanTargets(ctx context.Context, runID string) ([]CleanTarget, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT slot_id,workspace_id,session_id,path,state,reason,COALESCE(terminate_deadline,'') FROM clean_targets WHERE run_id=? ORDER BY slot_id`, runID)
+	rows, err := s.db.QueryContext(ctx, `SELECT slot_id,workspace_id,session_id,path,state,reason,COALESCE(terminate_deadline,''),accepted_quarantined FROM clean_targets WHERE run_id=? ORDER BY slot_id`, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +198,7 @@ func (s *Store) CleanTargets(ctx context.Context, runID string) ([]CleanTarget, 
 	var out []CleanTarget
 	for rows.Next() {
 		var target CleanTarget
-		if err := rows.Scan(&target.SlotID, &target.WorkspaceID, &target.SessionID, &target.Path, &target.State, &target.Reason, &target.TerminateDeadline); err != nil {
+		if err := rows.Scan(&target.SlotID, &target.WorkspaceID, &target.SessionID, &target.Path, &target.State, &target.Reason, &target.TerminateDeadline, &target.AcceptedQuarantined); err != nil {
 			return nil, err
 		}
 		out = append(out, target)
