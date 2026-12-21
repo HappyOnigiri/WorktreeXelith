@@ -76,16 +76,18 @@ func (m *Manager) resolveLeaseAttrs(ctx context.Context, kind, ownerSessionID, o
 	return attrs, nil
 }
 
-// applyLeaseAttrs は貸出属性と lease.ttl による期限を session へ載せる。
+// applyLeaseAttrs は貸出属性と lease.ttl による期限を session へ載せる。path は貸出先の絶対パスである。
 // agent 起動には期限を付けない。lease.ttl が 0 の設定では期限を持たせず、返却は親の終了と wx release だけになる。
-func (m *Manager) applyLeaseAttrs(session *state.Session, attrs leaseAttrs) {
+func (m *Manager) applyLeaseAttrs(session *state.Session, attrs leaseAttrs, path string) {
 	if attrs.Kind == "" || attrs.Kind == state.LeaseKindAgent {
 		return
 	}
 	session.LeaseKind = attrs.Kind
 	session.LeaseOwnerSessionID = attrs.OwnerSessionID
 	session.LeaseOwnerPID = attrs.OwnerPID
-	session.LeaseLinkPath = attrs.LinkPath
+	if attrs.LinkPath != "" {
+		session.LeaseLinkPath, session.LeaseLinkTarget = attrs.LinkPath, path
+	}
 	if ttl := m.Config().System.Lease.TTL.Duration; ttl > 0 {
 		session.LeaseExpiresAt = state.FormatTime(time.Now().Add(ttl))
 	}

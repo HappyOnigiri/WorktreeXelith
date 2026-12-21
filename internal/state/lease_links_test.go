@@ -17,7 +17,7 @@ func TestLeaseLinksFollowTheLeaseAndItsOwner(t *testing.T) {
 	seedLease(t, store, "alone", LeaseKindPath, "", "", 0)
 	seedLease(t, store, "unlinked", LeaseKindPath, "", "", 0)
 	for _, id := range []string{"child", "alone"} {
-		if _, err := store.db.ExecContext(ctx, `UPDATE sessions SET lease_link_path=? WHERE id=?`, "/tmp/"+id, id); err != nil {
+		if _, err := store.db.ExecContext(ctx, `UPDATE sessions SET lease_link_path=?,lease_link_target=? WHERE id=?`, "/tmp/"+id, "/slots/"+id, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,7 +35,7 @@ func TestLeaseLinksFollowTheLeaseAndItsOwner(t *testing.T) {
 		}
 		got := map[string]bool{}
 		for _, link := range links {
-			if link.Path != "/tmp/"+link.SessionID || link.SlotID != link.SessionID {
+			if link.Path != "/tmp/"+link.SessionID || link.Target != "/slots/"+link.SessionID {
 				t.Fatalf("%s: link=%+v", step, link)
 			}
 			got[link.SessionID] = true

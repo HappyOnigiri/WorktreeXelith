@@ -68,19 +68,7 @@ func (m *Manager) cleanLeaseLinksWithin(ctx context.Context, directory string) e
 }
 
 func (m *Manager) cleanLeaseLink(ctx context.Context, link state.LeaseLink) error {
-	slot, err := m.store.Slot(ctx, link.SlotID)
-	if err != nil {
-		return err
-	}
-	kind, err := m.store.SessionWorkspaceKind(ctx, link.SessionID)
-	if err != nil {
-		return err
-	}
-	repositories, err := m.store.SlotRepositories(ctx, link.SlotID)
-	if err != nil {
-		return err
-	}
-	if err := unlinkLeaseLink(link.Path, leasePath(slot.Path, kind, repositories)); err != nil {
+	if err := unlinkLeaseLink(link.Path, link.Target); err != nil {
 		return err
 	}
 	return m.store.ClearLeaseLink(ctx, link)

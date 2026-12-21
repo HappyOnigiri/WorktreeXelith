@@ -291,6 +291,38 @@ func TestLeaseLinkRemovalIsRetried(t *testing.T) {
 	}
 }
 
+// symlink を消せないうちに workspace の登録が消えても、後の周期処理が消す。
+func TestLeaseLinkRemovalSurvivesForget(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f, repo := leaseWorktreeFixture(t)
+	ctx := context.Background()
+	parent := filepath.Join(f.Root, "locked")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "original")
+	lease := leaseWithLink(t, f, repo, link, Lease{})
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	if _, err := f.Manager.ReleaseLease(ctx, lease.SessionID, "wx-release", true); err != nil {
+		t.Fatal(err)
+	}
+	// 破棄した slot の削除が終わるまでは forget が断られる。
+	waitUntil(t, 20*time.Second, func() bool { return f.Store.ForgetWorkspace(ctx, lease.SourceWorkspace) == nil })
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.Manager.reconcileExpiredLeases(ctx)
+	if session, err := f.Store.SessionByID(ctx, lease.SessionID); pathExists(link) || err != nil || session.LeaseLinkPath != "" {
+		t.Fatalf("link exists=%v session=%+v err=%v, want both cleared", pathExists(link), session, err)
+	}
+}
+
 // agent が習慣で git worktree remove を実行しても、lock 済みの貸出先は消えない。
 func TestGitWorktreeRemoveThroughALinkKeepsTheLease(t *testing.T) {
 	t.Parallel()

@@ -216,12 +216,12 @@ func TestApplyLeaseAttrsSkipsExpiryWhenTTLIsZero(t *testing.T) {
 	t.Parallel()
 	f := manualManagerFixture(t, func(s *managerFixtureSetup) { s.Config.Lease.TTL.Duration = 0 })
 	session := state.Session{ID: "session"}
-	f.Manager.applyLeaseAttrs(&session, leaseAttrs{Kind: state.LeaseKindPath, OwnerSessionID: "owner", OwnerPID: 4242})
+	f.Manager.applyLeaseAttrs(&session, leaseAttrs{Kind: state.LeaseKindPath, OwnerSessionID: "owner", OwnerPID: 4242}, "")
 	if session.LeaseKind != state.LeaseKindPath || session.LeaseOwnerSessionID != "owner" || session.LeaseOwnerPID != 4242 || session.LeaseExpiresAt != "" {
 		t.Fatalf("session=%+v, want no deadline", session)
 	}
 	agent := state.Session{ID: "agent"}
-	f.Manager.applyLeaseAttrs(&agent, leaseAttrs{})
+	f.Manager.applyLeaseAttrs(&agent, leaseAttrs{}, "")
 	if agent.LeaseKind != "" || agent.LeaseExpiresAt != "" || agent.LeaseOwnerPID != 0 {
 		t.Fatalf("agent session=%+v, want untouched lease columns", agent)
 	}

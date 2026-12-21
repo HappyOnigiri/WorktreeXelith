@@ -86,7 +86,7 @@ func (m *Manager) allocateWithID(ctx context.Context, id, rootPath, rootID, toke
 	}
 	leasePathValue := leasePath(slotPath, w.Kind, repos)
 	session := state.Session{ID: id, WorkspaceID: string(w.ID), SlotID: id, ParentSessionID: parent, State: sessionState, AgentKind: agent, ClientPID: pid, TokenHash: state.HashToken(token)}
-	m.applyLeaseAttrs(&session, attrs)
+	m.applyLeaseAttrs(&session, attrs, leasePathValue)
 	if sessionState == "RESTORING" {
 		if len(pendingAgentID) > 0 {
 			session.PendingAgentSessionID = pendingAgentID[0]

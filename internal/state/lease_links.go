@@ -7,7 +7,7 @@ import (
 
 // LeaseLink は返却された貸出が残した symlink の記録である。
 type LeaseLink struct {
-	SessionID, SlotID, Path string
+	SessionID, Path, Target string
 }
 
 // leaseLinkInUse は、symlink を持つ session s とその親 pa がどちらも使用中であることを表す条件である。
@@ -16,7 +16,7 @@ const leaseLinkInUse = `(s.state IN ('STARTING','ACTIVE','UNBOUND','RESTORING') 
 
 // ReturnedLeaseLinks は後始末が必要な symlink の記録を返す。
 func (s *Store) ReturnedLeaseLinks(ctx context.Context) ([]LeaseLink, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.slot_id,s.lease_link_path FROM sessions s LEFT JOIN sessions pa ON pa.id=s.lease_owner_session_id
+	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.lease_link_path,COALESCE(s.lease_link_target,'') FROM sessions s LEFT JOIN sessions pa ON pa.id=s.lease_owner_session_id
 		WHERE s.lease_link_path IS NOT NULL AND NOT `+leaseLinkInUse)
 	if err != nil {
 		return nil, err
@@ -25,7 +25,7 @@ func (s *Store) ReturnedLeaseLinks(ctx context.Context) ([]LeaseLink, error) {
 	var out []LeaseLink
 	for rows.Next() {
 		var link LeaseLink
-		if err := rows.Scan(&link.SessionID, &link.SlotID, &link.Path); err != nil {
+		if err := rows.Scan(&link.SessionID, &link.Path, &link.Target); err != nil {
 			return nil, err
 		}
 		out = append(out, link)
@@ -54,6 +54,6 @@ func (s *Store) ConfirmLeaseLink(ctx context.Context, id, token string) error {
 func (s *Store) ClearLeaseLink(ctx context.Context, link LeaseLink) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET lease_link_path=NULL WHERE id=? AND lease_link_path=?`, link.SessionID, link.Path)
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET lease_link_path=NULL,lease_link_target=NULL WHERE id=? AND lease_link_path=?`, link.SessionID, link.Path)
 	return err
 }
