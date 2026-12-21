@@ -20,7 +20,8 @@ CIのランナーは全てlinuxなので、platform依存の実装を触った�
 - 破壊的操作はpinしたroot descriptorの配下に閉じ、descriptorが無い場合にパス名で代替しない。
   root自身より上の祖先成分は検査しない。
   単一ユーザー・単一マシンでは祖先を差し替える相手がおらず、symlink配下にworktree rootやソースリポジトリを置けるようにするためである。
-  例外は`wx new --link`のsymlinkだけで、sessionに記録したパスにあり、そのsessionの貸出先を指す場合に限り、symlink自体をunlinkしてよい。
+  例外は`wx new --link`だけで、sessionに記録したパスにあり、そのsessionの貸出先を指す場合に限り、symlink自体をunlinkしてよい。
+  そのsymlinkを作るときに限り、指定されたパスにある空のディレクトリを取り除いてよい。
 - `storage.worktree_root`を変更しても、既存slotは登録済みのroot世代で寿命を全うする（移動・STALE化しない）。
 - 貸出中のslotのworktreeを書き換えない。
   READYのHot Standbyは`worktree.reuse_standby`が有効で更新適合条件を満たす場合に限り、貸出予約後・起動前に要求OIDへ更新してよい。
