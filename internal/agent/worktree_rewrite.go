@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -248,7 +249,7 @@ func classifyWorktreeAddCommand(command string, location worktreeAddLocation) wo
 	}
 	switch {
 	case !found && nestedWorktreeAdd(segments):
-		// 候補が見つからないときだけ、深さ 1 の `sh -c "..."` を拾う。eval や変数経由は塞がない。
+		// 包まれた形は wx new へ写せず、通すと wx が管理しない worktree が作られる。変数や heredoc を経由する形は塞がない。
 		return denyWorktreeAdd(denyReasonWrapped)
 	case !found:
 		return ignoreWorktreeAdd()
@@ -401,22 +402,62 @@ func isAssignmentWord(word string) bool {
 
 var nestedShellNames = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true}
 
-// nestedWorktreeAdd は `sh -c "git worktree add ..."` を深さ 1 だけ見る。
+// commandWrappers は、後ろの引数を別のコマンドとして実行するコマンドである。
+// grep や git commit のように引数を文字列として扱うコマンドは、誤って拒否しないよう含めない。
+var commandWrappers = map[string]bool{
+	"builtin": true, "caffeinate": true, "command": true, "env": true, "exec": true, "nice": true, "nohup": true,
+	"setsid": true, "stdbuf": true, "sudo": true, "time": true, "timeout": true, "xargs": true,
+}
+
+// nestedWorktreeAdd は、別の shell やコマンドに包まれて実行される git worktree add があるかを返す。
 func nestedWorktreeAdd(segments [][]shellWord) bool {
-	for _, segment := range segments {
-		if len(segment) == 0 || !nestedShellNames[filepath.Base(segment[0].value)] {
+	return slices.ContainsFunc(segments, func(segment []shellWord) bool {
+		segment = segment[reservedPrefix(segment):]
+		if _, ok := gitWorktreeAddArguments(segment); ok {
+			return true
+		}
+		for len(segment) > 0 && isAssignmentWord(segment[0].value) {
+			segment = segment[1:]
+		}
+		return wrappedWorktreeAdd(segment)
+	})
+}
+
+// wrappedWorktreeAdd は、包むコマンドで始まる segment の中を調べる。
+// 最初に見つけた shell か eval の結果で決めるのは、入れ子を何度も読み直さないためである。
+func wrappedWorktreeAdd(segment []shellWord) bool {
+	for index, word := range segment {
+		name := filepath.Base(word.value)
+		switch {
+		case name == "eval":
+			var script strings.Builder
+			for _, argument := range segment[index+1:] {
+				script.WriteString(argument.value + " ")
+			}
+			inner, _ := lexShellCommand(script.String())
+			return nestedWorktreeAdd(inner)
+		case nestedShellNames[name]:
+			return shellScriptAddsWorktree(segment[index+1:])
+		case index == 0 && !commandWrappers[name]:
+			return false
+		case name == "git":
+			if _, ok := gitWorktreeAddArguments(segment[index:]); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// shellScriptAddsWorktree は shell の引数のうち、`-c` や `-lc` に続くスクリプトを調べる。
+func shellScriptAddsWorktree(arguments []shellWord) bool {
+	for index := 0; index+1 < len(arguments); index++ {
+		option := arguments[index].value
+		if !strings.HasPrefix(option, "-") || strings.HasPrefix(option, "--") || !strings.HasSuffix(option, "c") {
 			continue
 		}
-		for index := 1; index+1 < len(segment); index++ {
-			if segment[index].value != "-c" {
-				continue
-			}
-			inner, _ := lexShellCommand(segment[index+1].value)
-			for _, innerSegment := range inner {
-				if _, ok := gitWorktreeAddArguments(innerSegment); ok {
-					return true
-				}
-			}
+		if inner, _ := lexShellCommand(arguments[index+1].value); nestedWorktreeAdd(inner) {
+			return true
 		}
 	}
 	return false
