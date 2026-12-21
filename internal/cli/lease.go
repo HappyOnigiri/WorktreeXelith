@@ -159,7 +159,7 @@ func (c Client) RunLeaseNew(ctx context.Context, branches, commits []string, jso
 }
 
 // RunLeaseNewFrom は cwd を起点に RunLeaseNew と同じ貸出をする。
-// commits は `[repo=]<object 名>` の起点指定で、git worktree add の起点に OID を書いた呼び出しの書き換え先になる。
+// commits は `[repo=]<object 名>` の起点指定で、WithStartPoint の指定があれば解決した commit で置き換わる。
 func (c Client) RunLeaseNewFrom(ctx context.Context, cwd string, branches, commits []string, jsonOut bool) int {
 	if len(c.pullRequests) > 0 && len(commits) > 0 {
 		return c.rejectPullRequestOptions()
@@ -175,12 +175,18 @@ func (c Client) RunLeaseNewFrom(ctx context.Context, cwd string, branches, commi
 	if err := c.checkLeaseWorktreeModeFrom(ctx, cwd); err != nil {
 		return reportLeaseErrorLanguage(err, cliLanguage(c))
 	}
+	commits, link, err := c.resolveLeaseRequest(ctx, cwd, commits)
+	if err != nil {
+		cliError(c, err)
+		return 1
+	}
 	if err := c.ensureDaemon(ctx); err != nil {
 		cliError(c, err)
 		return 1
 	}
+	// --start-point は cwd で解決した commit から貸し出すので、main worktree の HEAD を使うという確認は当てはまらない。
 	// --json は機械向けの経路なので確認を出さず、notice だけ stderr へ出して続行する。
-	if !c.confirmLinkedWorktreeBase(ctx, cwd, !jsonOut) {
+	if c.startPoint == nil && !c.confirmLinkedWorktreeBase(ctx, cwd, !jsonOut) {
 		fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.lease_cancelled", nil))
 		return 1
 	}
@@ -199,7 +205,7 @@ func (c Client) RunLeaseNewFrom(ctx context.Context, cwd string, branches, commi
 	}
 	params := rpc.ResolveAndLeaseParams{
 		Agent: leaseAgentKindPath, Branches: branches, ClientPID: 0, Commits: commits, PullRequests: c.pullRequests, SSHEnvironment: pullRequestSSHEnvironment(c.pullRequests), CWD: cwd, ForceCold: decision.ForceCold, ForceWorktree: c.forceWorktree,
-		LeaseKind: state.LeaseKindPath, LeaseOwnerSessionID: ownerID, LeaseOwnerToken: ownerToken, LeaseOwnerPID: leaseOwnerPIDFromEnvironment(),
+		LeaseKind: state.LeaseKindPath, LeaseOwnerSessionID: ownerID, LeaseOwnerToken: ownerToken, LeaseOwnerPID: leaseOwnerPIDFromEnvironment(), LeaseLinkPath: link,
 		Language: language,
 	}
 	// 貸出から準備待ちまでは signal を捕まえる。既定の disposition のまま Ctrl-C で即死すると、
@@ -273,6 +279,12 @@ func (c Client) RunLeaseNewFrom(ctx context.Context, cwd string, branches, commi
 			return 0
 		case setupCompletionContinue, setupCompletionStart:
 			// path貸出ではsetup promptをagentへ渡さないため、通常のhand offへ進む。
+		}
+	}
+	if link != "" {
+		if err := c.createLeaseLink(setupCtx, link, lease); err != nil {
+			cliError(c, err)
+			return 1
 		}
 	}
 	if jsonOut {

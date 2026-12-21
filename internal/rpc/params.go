@@ -10,6 +10,8 @@ package rpc
 // LeaseOwnerPID は親 session を持たない wx -n の起動元プロセスで、その終了がこの貸出の返却契機になる。
 // commentlint:allow-long -- 4 フィールドの由来をまとめて示す
 
+// LeaseLinkPath は wx new --link が貸出先への symlink を置く絶対パスで、path 貸出だけが指定できる。
+
 // PrepareCopyMode と PrepareCOWMinSizeKiB は、この貸出で準備する slot にだけ適用する設定の上書きである。
 // 空文字と null は上書きなしを表し、daemon の実効設定と設定ファイルはどちらも変更しない。
 // cow_min_size_kib は 0 が下限なしを意味するため、未指定と区別できるよう pointer で送る。
@@ -29,6 +31,7 @@ type ResolveAndLeaseParams struct {
 	LeaseOwnerSessionID  string   `json:"lease_owner_session_id"`
 	LeaseOwnerToken      string   `json:"lease_owner_token"`
 	LeaseOwnerPID        int      `json:"lease_owner_pid,omitempty"`
+	LeaseLinkPath        string   `json:"lease_link_path,omitempty"`
 	PrepareCopyMode      string   `json:"prepare_copy_mode"`
 	PrepareCOWMinSizeKiB *int     `json:"prepare_cow_min_size_kib"`
 	Language             string   `json:"language,omitempty"`

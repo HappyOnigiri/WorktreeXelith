@@ -193,7 +193,7 @@ func (m *Manager) leaseWorkspace(ctx context.Context, w discovery.Workspace, bra
 				sessionState = "STARTING"
 			}
 			session := state.Session{ID: ready.ID, WorkspaceID: string(w.ID), SlotID: ready.ID, State: sessionState, AgentKind: agent, ClientPID: pid, TokenHash: state.HashToken(token)}
-			m.applyLeaseAttrs(&session, attrs)
+			m.applyLeaseAttrs(&session, attrs, leasePathValue)
 			if retainErr := m.retainLease(session.ID, leasePathValue); retainErr != nil {
 				return Lease{}, false, retainErr
 			}

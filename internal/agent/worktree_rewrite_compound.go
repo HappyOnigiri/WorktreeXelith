@@ -1,472 +1,580 @@
 package agent
 
 import (
-	"context"
-	"errors"
-	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
-
-	"github.com/HappyOnigiri/WorktreeX/internal/gitx"
 )
 
-// compoundCommand は連結を区切りで分けた 1 つの単純コマンドである。
-// before と after は前後の繋ぎ方で、先頭と末尾は空、それ以外は区切りの原文か `|`・`&` である。
-// opaque は入れ子や heredoc があり、語だけでは内容を追えないことを表す。
-type compoundCommand struct {
-	words         []policyToken
-	before, after string
-	opaque        bool
-	redirect      bool
-}
-
-func (c compoundCommand) plain() bool {
-	return !c.opaque && !c.redirect
-}
-
-// shellReservedWords は制御構文を始める語で、続く git worktree add が条件付きで走ることを表す。
+// shellReservedWords は後ろに別のコマンドが続く予約語で、git worktree add の前に現れ得る。
 var shellReservedWords = map[string]bool{
-	"if": true, "then": true, "elif": true, "else": true, "fi": true, "for": true, "while": true, "until": true,
-	"do": true, "done": true, "case": true, "esac": true, "select": true, "function": true, "{": true, "}": true, "!": true,
+	"if": true, "then": true, "elif": true, "else": true, "while": true, "until": true, "do": true,
+	"{": true, "!": true, "time": true, "fi": true, "done": true, "esac": true, "}": true,
 }
 
-// compoundUnsafeCommands は実行先や実行内容を静的に追えなくするコマンドで、連結のどこにあっても書き換えない。
-// `env sh -c` や `sudo -u x bash` のような包む語を読み飛ばすと引数の形を取りこぼすので、先頭に限らずどの語にあっても拒否する。
-// `.` だけは `ls .` のような引数と区別できないため、先頭の語に限る。
-// commentlint:allow-long -- どの語でも拒否する理由と、`.` の例外を残す
-var compoundUnsafeCommands = map[string]bool{
-	"eval": true, "source": true, "exec": true, "pushd": true, "popd": true,
-	"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "xargs": true,
+// reservedPrefix は segment の先頭に並ぶ予約語の数を返す。
+func reservedPrefix(segment []shellWord) int {
+	index := 0
+	for index < len(segment) && !segment[index].quoted && shellReservedWords[segment[index].value] {
+		index++
+	}
+	return index
 }
 
-// compoundPathVariable は書き換えでパスを受け取る変数参照（`$WT` と `${WT}`）である。
-var compoundPathVariable = regexp.MustCompile(`^\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$`)
+// worktreeAddText は引数の中に書かれた git worktree add らしい文字列を拾う。
+var worktreeAddText = regexp.MustCompile(`worktree\s+add\b`)
 
-// compoundReservedVariables は代入すると後続のコマンドや shell 自体の振る舞いが変わる変数である。
-var compoundReservedVariables = map[string]bool{
-	"PATH": true, "HOME": true, "PWD": true, "OLDPWD": true, "IFS": true, "CDPATH": true, "SHELL": true, "TMPDIR": true,
+// directorySet は、ある時点でコマンドが走り得るディレクトリの集合である。
+// unknown は、静的に決められない場所で走る場合があることを表す。
+type directorySet struct {
+	paths   []string
+	unknown bool
 }
 
-const (
-	compoundLiteralPathVariable = "wx_worktree_path"
-	compoundCDPATHGuard         = `case "${CDPATH-}" in (*[!:]*) printf '%s\n' 'wx: CDPATH may change the cd destination; retry with an absolute or ./-prefixed cd path.' >&2; exit 1;; esac; `
-)
+func (s directorySet) union(other directorySet) directorySet {
+	out := directorySet{paths: slices.Clone(s.paths), unknown: s.unknown || other.unknown}
+	for _, path := range other.paths {
+		if !slices.Contains(out.paths, path) {
+			out.paths = append(out.paths, path)
+		}
+	}
+	return out
+}
 
-// rewriteCompoundWorktreeAdd は連結の中の git worktree add 1 つを wx new へ写す。
-// 前にある cd は追い、workspace 内に解決できる場合だけ受け付ける。
-// 第 2 戻り値は生成した cd の引数の位置で、生成しなかった場合は 0 を返す。
-func rewriteCompoundWorktreeAdd(ctx context.Context, command string, location worktreeAddLocation) (string, int, bool) {
+// worktreeAddFrame は 1 つの shell（最上位かサブシェル）の読みかけの状態である。
+type worktreeAddFrame struct {
+	directories directorySet
+	// skipped は `&&` の連鎖が途中で切れた場合のディレクトリで、連鎖が終わると directories に加える。
+	skipped directorySet
+	// listStart は `;`・改行・`&` で始まる今の並びに入る前のディレクトリで、`&` の左側の cd を取り消すために使う。
+	listStart directorySet
+	words     []policyToken
+	before    string
+	// control・loops・cases は開いている制御構文の数で、loopEdits は最も外の繰り返しに入った時点の書き換えの数である。
+	control, loops, cases, loopEdits int
+	// array は配列の要素を読んでいること、process は閉じた後に外のコマンドの続きへ戻るプロセス置換であることを表す。
+	array, process bool
+}
+
+type worktreeAddEdit struct {
+	start, end int
+	text       string
+}
+
+// worktreeAddWalker は command を先頭から読み、git worktree add ごとに実行先を確かめて置き換える。
+type worktreeAddWalker struct {
+	command  string
+	location worktreeAddLocation
+	frame    worktreeAddFrame
+	stack    []worktreeAddFrame
+	edits    []worktreeAddEdit
+	leased   policyDirectories
+	reason   string
+	// lost は関数定義があり、どこで呼ばれるか分からない本文が続くことを表す。
+	lost bool
+	// redirected は export などが git の参照先を差し替えたことを表す。
+	redirected bool
+	// nestedShell と heredoc は、heredoc の本文が別の shell で実行され得るかの判定に使う。
+	nestedShell, heredoc bool
+	candidates           int
+}
+
+// rewriteWorktreeAdds は command の中の git worktree add を、すべてその場で wx new へ置き換える。
+// allow で返す command に git worktree add が残らないよう、1 つでも置き換えられなければ全体を拒否する。
+func rewriteWorktreeAdds(command string, location worktreeAddLocation) worktreeAddVerdict {
 	tokens, ok := lexPolicyCommand(command)
 	if !ok {
-		return "", 0, false
+		return denyWorktreeAdd(denyReasonUnsupported)
 	}
-	if candidates, unsafe := scanCompoundTokens(tokens); candidates != 1 || unsafe {
-		return "", 0, false
+	walker := &worktreeAddWalker{command: command, location: location}
+	walker.frame.directories = directorySet{paths: []string{location.cwd}}
+	walker.frame.listStart = walker.frame.directories
+	walker.walk(joinSubstitutions(tokens))
+	if walker.reason == "" && walker.nestedShell && walker.heredoc && len(worktreeAddText.FindAllString(command, -1)) > walker.candidates {
+		walker.deny(denyReasonWrapped)
 	}
-	commands, ok := splitCompoundCommands(tokens)
-	if !ok {
-		return "", 0, false
+	switch {
+	case walker.reason != "":
+		return denyWorktreeAdd(walker.reason)
+	case walker.candidates == 0:
+		return denyWorktreeAdd(denyReasonUnsupported)
+	case len(walker.edits) == 0:
+		return ignoreWorktreeAdd()
 	}
-	walk := compoundWalk{directory: location.cwd, root: location.root}
-	for index, current := range commands {
-		if !walk.admit(current) {
-			return "", 0, false
-		}
-		words := policyShellWords(current.words)
-		candidate, isCandidate := gitWorktreeAddArguments(words)
-		if !isCandidate {
-			if !walk.follow(words, current) {
-				return "", 0, false
-			}
+	var rewritten strings.Builder
+	position := 0
+	for _, edit := range walker.edits {
+		rewritten.WriteString(command[position:edit.start])
+		rewritten.WriteString(edit.text)
+		position = edit.end
+	}
+	rewritten.WriteString(command[position:])
+	return worktreeAddVerdict{decision: worktreeAddRewrite, command: rewritten.String(), leased: walker.leased}
+}
+
+// joinSubstitutions は、字句解析が別の token に分ける引用なしの `$(...)` を 1 つの語へまとめる。
+func joinSubstitutions(tokens []policyToken) []policyToken {
+	var out []policyToken
+	for index := 0; index < len(tokens); index++ {
+		token := tokens[index]
+		if token.kind != policyTokenOpen || token.operator != "$(" || len(out) == 0 {
+			out = append(out, token)
 			continue
 		}
-		switch current.before {
-		case "", ";", "&&", "\n":
-		default:
-			return "", 0, false
-		}
-		if !current.plain() || (current.after != "" && current.after != "&&") {
-			return "", 0, false
-		}
-		verdict := rewriteWorktreeAddCandidate(candidate, worktreeAddLocation{cwd: walk.directory, root: location.root})
-		if verdict.decision != worktreeAddRewrite {
-			return "", 0, false
-		}
-		if len(candidate.directories) == 0 && (walk.moved || !verdict.path.expanded) && !walk.inRepository() {
-			return "", 0, false
-		}
-		if !verdict.path.expanded && verdict.startPoint == "HEAD" {
-			// 先行コマンドがあると、実行時の HEAD が解析時と同じか分からない。
-			if index != 0 {
-				return "", 0, false
+		depth, end := 1, index+1
+		for ; end < len(tokens); end++ {
+			if tokens[end].kind == policyTokenOpen {
+				depth++
+			} else if tokens[end].kind == policyTokenClose {
+				depth--
 			}
-			directory := verdict.directory
-			if directory == "" {
-				directory = walk.directory
-			}
-			oid := literalWorktreeHead(ctx, directory)
-			if oid == "" {
-				return "", 0, false
-			}
-			verdict.command = "wx new --commit " + oid
-		}
-		return compoundReplacement(command, verdict, current, commands[index+1:], walk.directory)
-	}
-	return "", 0, false
-}
-
-// literalWorktreeHead は明示された HEAD を、元のリポジトリのコミットに固定する。
-func literalWorktreeHead(ctx context.Context, directory string) string {
-	if directory == "" {
-		return ""
-	}
-	runner := &gitx.Runner{Timeout: branchPolicyGitTimeout}
-	result, err := runner.Run(ctx, directory, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil {
-		return ""
-	}
-	oid := strings.TrimSpace(result.Stdout)
-	if len(oid) != 40 || !gitx.IsHexObjectName(oid) {
-		return ""
-	}
-	return oid
-}
-
-// scanCompoundTokens は置換の本文まで含めて git worktree add の数を数え、実行内容を静的に追えなくするコマンドの有無を返す。
-// allow で返す command に、書き換えなかった git worktree add が残らないようにするためである。
-// `env git worktree add` や `nohup git worktree add` も逃さないよう、語の並びに `worktree add` があれば候補に数える。
-// commentlint:allow-long -- 本文まで数える理由と、候補を広く数える理由を残す
-func scanCompoundTokens(tokens []policyToken) (candidates int, unsafe bool) {
-	var words []shellWord
-	flush := func() {
-		for index := range words {
-			if index+1 < len(words) && words[index].value == "worktree" && words[index+1].value == "add" {
-				candidates++
+			if depth == 0 {
 				break
 			}
 		}
-		first := 0
-		for first < len(words) && isAssignmentWord(words[first].value) {
-			first++
+		if end == len(tokens) {
+			return append(out, tokens[index:]...)
 		}
-		for index := first; index < len(words); index++ {
-			name := filepath.Base(words[index].value)
-			if compoundUnsafeCommands[name] || (index == first && name == ".") {
-				unsafe = true
-			}
+		// 直前の token は必ず `$` で終わる語である。
+		word := &out[len(out)-1]
+		word.word.substitutions = append(slices.Clone(word.word.substitutions), joinSubstitutions(tokens[index+1:end]))
+		word.end = tokens[end].end
+		if end+1 < len(tokens) && tokens[end+1].kind == policyTokenWord && tokens[end+1].start == word.end {
+			end++
+			word.word.value += tokens[end].word.value
+			word.word.quoted = word.word.quoted || tokens[end].word.quoted
+			word.word.globbed = word.word.globbed || tokens[end].word.globbed
+			word.word.substitutions = append(word.word.substitutions, tokens[end].word.substitutions...)
+			word.end = tokens[end].end
 		}
-		words = nil
+		index = end
 	}
-	for _, token := range tokens {
-		if token.kind != policyTokenWord {
-			flush()
-			continue
-		}
-		for _, body := range token.word.substitutions {
-			bodyCandidates, bodyUnsafe := scanCompoundTokens(body)
-			candidates += bodyCandidates
-			unsafe = unsafe || bodyUnsafe
-		}
-		words = append(words, policyShellWord(token.word))
-	}
-	flush()
-	return candidates, unsafe
+	return out
 }
 
-// splitCompoundCommands は token 列を単純コマンドへ分ける。候補より後ろの構文は問わないが、
-// 括弧が現れた後は候補が入れ子の中にあり得るので、以降のコマンドを opaque にする。
-// 引用されていない `$(...)` の中身は外側のコマンドに数えず、それを含むコマンドを opaque にする。
-func splitCompoundCommands(tokens []policyToken) ([]compoundCommand, bool) {
-	var commands []compoundCommand
-	var current compoundCommand
-	nested := false
-	substitution := 0
-	closeCommand := func(after string) {
-		// && の直後の改行は同じ連結を続ける。
-		if after == "\n" && current.before == "&&" && len(current.words) == 0 && current.plain() {
-			return
-		}
-		current.after = after
-		if len(current.words) > 0 {
-			commands = append(commands, current)
-		}
-		current = compoundCommand{before: after, opaque: nested}
+func (w *worktreeAddWalker) deny(reason string) {
+	if w.reason == "" {
+		w.reason = reason
 	}
-	for _, token := range tokens {
-		if substitution > 0 {
-			if token.kind == policyTokenOpen {
-				substitution++
-			} else if token.kind == policyTokenClose {
-				substitution--
-			}
-			continue
-		}
-		if token.kind == policyTokenOpen && token.operator == "$(" {
-			substitution++
-			current.opaque = true
-			continue
-		}
+}
+
+func (w *worktreeAddWalker) walk(tokens []policyToken) {
+	redirectTarget := false
+	for index, token := range tokens {
 		switch token.kind {
 		case policyTokenWord:
-			current.words = append(current.words, token)
-		case policyTokenSeparator:
-			closeCommand(token.operator)
-		case policyTokenPipe:
-			closeCommand("|")
-		case policyTokenBackground:
-			closeCommand("&")
-		case policyTokenOpen, policyTokenClose:
-			nested = true
-			current.opaque = true
+			for _, body := range token.word.substitutions {
+				if substitutionAddsWorktree(body) {
+					w.deny(denyReasonWrapped)
+				}
+			}
+			if redirectTarget {
+				redirectTarget = false
+				continue
+			}
+			w.frame.words = append(w.frame.words, token)
 		case policyTokenRedirect:
-			current.redirect = true
-			current.opaque = current.opaque || strings.HasPrefix(token.operator, "<<")
+			redirectTarget = true
+			w.heredoc = w.heredoc || strings.HasPrefix(token.operator, "<<")
+		case policyTokenOpen:
+			w.open(index+1 < len(tokens) && tokens[index+1].kind == policyTokenClose, redirectTarget, token)
+			redirectTarget = false
+		case policyTokenClose:
+			w.close()
+		case policyTokenSeparator:
+			w.finish(token.operator)
+		case policyTokenPipe:
+			w.finish("|")
+		case policyTokenBackground:
+			w.finish("&")
 		}
 	}
-	closeCommand("")
-	return commands, len(commands) > 0
-}
-
-// compoundWalk は候補より前のコマンドを順に読み、候補が走るディレクトリを追う。
-type compoundWalk struct {
-	directory, root, canonicalRoot string
-	// moved は cd で cwd から移ったこと、conditional は最後の cd が `&&` の後にあり走らない場合があることを表す。
-	moved, conditional bool
-}
-
-// inRepository は作成コマンドの実行先が workspace 内のリポジトリにあるかを返す。
-func (w compoundWalk) inRepository() bool {
-	if w.moved {
-		return insideRepository(w.directory, w.canonicalRoot)
+	w.finish("")
+	if len(w.stack) > 0 {
+		w.deny(denyReasonUnsupported)
 	}
-	directory, dirErr := filepath.EvalSymlinks(w.directory)
-	root, rootErr := filepath.EvalSymlinks(w.root)
-	return dirErr == nil && rootErr == nil && withinDirectory(root, directory) && insideRepository(directory, root)
 }
 
-// admit はコマンドの前の繋ぎ方が、追っているディレクトリを不確かにしないかを返す。
-// `&&` の後の cd は前が失敗すると走らないので、その後に `;` や改行で続くコマンドは cd の有無が分からない。
-func (w *compoundWalk) admit(current compoundCommand) bool {
-	if !w.moved {
-		return true
+func (w *worktreeAddWalker) open(empty, process bool, token policyToken) {
+	array := false
+	if !process {
+		if words := w.frame.words; len(words) > 0 {
+			last := words[len(words)-1]
+			array = last.end == token.start && strings.HasSuffix(last.word.value, "=")
+			w.lost = w.lost || (empty && !array)
+		}
+		w.finish("(")
 	}
-	switch current.before {
+	directories := w.frame.directories
+	w.stack = append(w.stack, w.frame)
+	w.frame = worktreeAddFrame{directories: directories, listStart: directories, array: array, process: process}
+}
+
+func (w *worktreeAddWalker) close() {
+	w.finish(";")
+	if w.frame.cases > 0 {
+		// case のパターンを閉じる括弧で、サブシェルの終わりではない。
+		return
+	}
+	if len(w.stack) == 0 {
+		w.deny(denyReasonUnsupported)
+		return
+	}
+	process := w.frame.process
+	w.frame = w.stack[len(w.stack)-1]
+	w.stack = w.stack[:len(w.stack)-1]
+	if !process {
+		w.frame.before = ")"
+	}
+}
+
+// finish は区切り after の手前までのコマンドを読み、後続が走り得るディレクトリを更新する。
+func (w *worktreeAddWalker) finish(after string) {
+	frame := &w.frame
+	tokens := frame.words
+	frame.words = nil
+	if len(tokens) > 0 {
+		w.simpleCommand(tokens, frame.before, after)
+	} else if after == "\n" && (frame.before == "&&" || frame.before == "||" || frame.before == "|") {
+		// 演算子の直後の改行は同じ連結を続ける。
+		return
+	}
+	switch after {
+	case "(":
+		return
 	case "&&", "|":
-		return true
-	case ";", "\n":
-		return !w.conditional
+	case "&":
+		frame.directories, frame.skipped = frame.listStart, directorySet{}
 	default:
-		return false
+		frame.directories, frame.skipped = frame.directories.union(frame.skipped), directorySet{}
+	}
+	if after == ";" || after == "\n" || after == "&" {
+		frame.listStart = frame.directories
+	}
+	frame.before = after
+}
+
+func (w *worktreeAddWalker) simpleCommand(tokens []policyToken, before, after string) {
+	words := make([]shellWord, 0, len(tokens))
+	for _, token := range tokens {
+		words = append(words, w.shellWord(token))
+	}
+	if w.frame.array {
+		if addsWorktree(words) {
+			w.deny(denyReasonWrapped)
+		}
+		return
+	}
+	for _, word := range words[:reservedPrefix(words)] {
+		w.reserved(word.value)
+	}
+	first := reservedPrefix(words)
+	words, tokens = words[first:], tokens[first:]
+	if len(words) == 0 {
+		return
+	}
+	if !words[0].quoted {
+		// これらの後ろはコマンドではなく、変数名や値やパターンの並びである。
+		switch words[0].value {
+		case "for", "select", "case":
+			w.reserved(words[0].value)
+			return
+		case "function":
+			w.lost = true
+			if addsWorktree(words) {
+				w.deny(denyReasonWrapped)
+			}
+			return
+		}
+	}
+	if candidate, ok := gitWorktreeAddArguments(words); ok {
+		w.candidates++
+		w.rewrite(candidate, tokens)
+		return
+	}
+	if wrapsWorktreeAdd(words) {
+		w.deny(denyReasonWrapped)
+	}
+	w.nestedShell = w.nestedShell || slices.ContainsFunc(words, func(word shellWord) bool { return nestedShellNames[filepath.Base(word.value)] })
+	w.follow(words, before, after)
+}
+
+// reserved は制御構文の開閉を数える。
+func (w *worktreeAddWalker) reserved(word string) {
+	frame := &w.frame
+	switch word {
+	case "for", "select", "while", "until":
+		if frame.loops == 0 {
+			frame.loopEdits = len(w.edits)
+		}
+		frame.loops++
+		frame.control++
+	case "if", "{":
+		frame.control++
+	case "case":
+		frame.cases++
+		frame.control++
+	case "done":
+		frame.loops--
+		frame.control--
+	case "esac":
+		frame.cases--
+		frame.control--
+	case "fi", "}":
+		frame.control--
 	}
 }
 
-// follow は候補より前のコマンド 1 つを読む。実行先を変えるコマンドのうち、追えるのは引数 1 つの cd だけである。
-func (w *compoundWalk) follow(words []shellWord, current compoundCommand) bool {
+// follow は git worktree add 以外のコマンドを読み、後続の実行先や参照先を変えるものだけを追う。
+func (w *worktreeAddWalker) follow(words []shellWord, before, after string) {
 	index := 0
 	for index < len(words) && isAssignmentWord(words[index].value) {
 		index++
 	}
-	if index >= len(words) {
-		return true
+	exports := index == len(words)
+	if !exports {
+		switch words[index].value {
+		case "export", "declare", "typeset":
+			exports = true
+		}
 	}
-	if shellReservedWords[words[index].value] {
-		return false
+	if exports {
+		for _, word := range words {
+			if name, _, assigned := strings.Cut(word.value, "="); assigned && strings.HasPrefix(name, "GIT_") {
+				w.redirected = true
+			}
+		}
+		return
 	}
-	if words[index].value == "command" {
+	for index < len(words)-1 && (words[index].value == "command" || words[index].value == "builtin") {
 		index++
-		for index < len(words) && words[index].value == "-p" {
-			index++
-		}
-		if index < len(words) && words[index].value == "--" {
+		for index < len(words)-1 && (words[index].value == "-p" || words[index].value == "--") {
 			index++
 		}
 	}
-	if index == len(words) || filepath.Base(words[index].value) != "cd" {
-		return true
+	switch words[index].value {
+	case "cd":
+		w.changeDirectory(words[index+1:], before, after)
+	case "eval", "source", ".", "pushd", "popd":
+		w.frame.directories = directorySet{unknown: true}
 	}
-	// パイプの中の cd は別プロセスで走り、`||` の後の cd は走るとは限らない。
-	if !current.plain() || len(words) != index+2 || current.after == "|" || current.after == "&" || current.before == "||" || current.before == "|" {
-		return false
-	}
-	target := words[index+1]
-	if w.directory == "" && !filepath.IsAbs(target.value) && !target.tilde {
-		return false
-	}
-	resolved := resolvePolicyDirectory(commandWord{value: target.value, quoted: target.quoted, expanded: target.expanded, globbed: target.globbed, tilde: target.tilde}, w.directory)
-	if resolved == "" || w.root == "" {
-		return false
-	}
-	canonicalRoot, err := filepath.EvalSymlinks(w.root)
-	if err != nil || !withinDirectory(canonicalRoot, resolved) {
-		return false
-	}
-	w.directory, w.canonicalRoot, w.moved, w.conditional = resolved, canonicalRoot, true, current.before == "&&"
-	return true
 }
 
-// compoundReplacement は貸出先を表示し、固定パスの場合は続く cd の行き先にも渡す。
-func compoundReplacement(command string, verdict worktreeAddVerdict, current compoundCommand, following []compoundCommand, cwd string) (string, int, bool) {
-	start := current.words[0].start
-	end := current.words[len(current.words)-1].end
-	var name, leaseGuard string
-	if verdict.path.expanded {
-		match := compoundPathVariable.FindStringSubmatch(verdict.path.value)
-		if match == nil {
-			return "", 0, false
-		}
-		name = match[1] + match[2]
-		if compoundReservedVariables[name] {
-			return "", 0, false
-		}
-	} else {
-		name = compoundLiteralPathVariable
-		if current.after != "&&" || strings.Contains(command, name) || !literalWorktreeConsumer(verdict, following, cwd) {
-			return "", 0, false
-		}
-		words := following[0].words
-		if strings.Trim(command[end:words[0].start], " \t\n") != "&&" {
-			return "", 0, false
-		}
-		end = words[len(words)-1].end
-		target := words[len(words)-1].word.value
-		// cd が CDPATH を参照する形では、貸出前に実行時の値を確かめる。
-		if !filepath.IsAbs(target) && !strings.HasPrefix(target, "./") {
-			leaseGuard = compoundCDPATHGuard
-		}
-	}
-	inner := verdict.command
-	if verdict.directory != "" {
-		inner = "cd " + shellSingleQuote(verdict.directory) + " && " + inner
-	}
-	lease := name + "=$(" + leaseGuard + inner + `) && echo "` + name + `=$` + name + `"`
-	prefix := command[:start] + lease
-	if !verdict.path.expanded {
-		prefix += " && cd -- "
-		return prefix + `"$` + name + `"` + command[end:], len(prefix), true
-	}
-	return prefix + command[end:], 0, true
-}
-
-// literalWorktreeConsumer は固定パスを直後の cd だけが消費し、貸出に失敗すれば後続が走らないことを確認する。
-func literalWorktreeConsumer(verdict worktreeAddVerdict, following []compoundCommand, cwd string) bool {
-	if len(following) == 0 {
-		return false
-	}
-	cd := following[0]
-	if cd.before != "&&" || !cd.plain() || (cd.after != "" && cd.after != "&&") || cd.words[0].word.value != "cd" {
-		return false
-	}
-	args := cd.words[1:]
-	if len(args) == 2 && args[0].word.value == "--" {
+// changeDirectory は cd の行き先を、cd が走らない場合や失敗した場合の実行先と合わせて記録する。
+func (w *worktreeAddWalker) changeDirectory(args []shellWord, before, after string) {
+	frame := &w.frame
+	for len(args) > 1 && (args[0].value == "--" || args[0].value == "-P" || args[0].value == "-L") {
 		args = args[1:]
 	}
-	if len(args) != 1 || strings.HasPrefix(args[0].word.value, "-") {
-		return false
+	previous := frame.directories
+	next := directorySet{unknown: true}
+	if len(args) == 1 && !strings.HasPrefix(args[0].value, "-") {
+		next = w.resolve(args[0], previous)
 	}
-	gitCWD := cwd
-	if verdict.directory != "" {
-		gitCWD = verdict.directory
+	switch {
+	case before == "||":
+		// 前の cd が失敗した場合にだけ走ることがあり、相対パスの起点が決まらない。
+		next = next.union(previous)
+		next.unknown = next.unknown || !filepath.IsAbs(args[0].value)
+	case before == "|" || after == "|" || frame.control > 0:
+		// パイプの中の cd が後続に効くかは shell により、制御構文の中の cd は走るとは限らない。
+		next = next.union(previous)
+	case before == "&&":
+		frame.skipped = frame.skipped.union(previous)
 	}
-	target := literalWorktreePath(verdict.path, gitCWD)
-	if target == "" || target != literalWorktreePath(policyShellWord(args[0].word), cwd) {
-		return false
+	frame.directories = next
+	if frame.loops > 0 && len(w.edits) > frame.loopEdits && !w.runsInRepository(next) {
+		// 次の繰り返しでは、読み終えた git worktree add がこの行き先で走る。
+		w.deny(denyReasonWorkingDirectory)
 	}
-	return literalWorktreeSuffix(following[1:], target)
 }
 
-// literalWorktreePath は存在しない作成先も比べるため、親の symlink によって意味が変わる .. を除いて比較する。
-func literalWorktreePath(word shellWord, cwd string) string {
-	if word.value == "" || word.expanded || word.globbed || word.tilde {
-		return ""
+func (w *worktreeAddWalker) resolve(target shellWord, bases directorySet) directorySet {
+	out := directorySet{unknown: bases.unknown && !filepath.IsAbs(target.value)}
+	paths := bases.paths
+	if len(paths) == 0 {
+		paths = []string{""}
 	}
-	for _, component := range strings.Split(word.value, "/") {
-		if component == ".." {
-			return ""
+	for _, base := range paths {
+		resolved := ""
+		if base != "" || filepath.IsAbs(target.value) || target.tilde {
+			resolved = w.leased.resolve(target.policyWord(), base)
 		}
-	}
-	path := filepath.Clean(word.value)
-	if path == "." || path == "/" {
-		return ""
-	}
-	if !filepath.IsAbs(path) {
-		if cwd == "" {
-			return path
+		if resolved == "" {
+			out.unknown = true
+			continue
 		}
-		path = filepath.Join(cwd, path)
+		out = out.union(directorySet{paths: []string{resolved}})
 	}
-	parent := resolveLiteralWorktreePath(filepath.Dir(path))
-	if parent == "" {
-		return ""
-	}
-	return filepath.Join(parent, filepath.Base(path))
+	return out
 }
 
-// resolveLiteralWorktreePath は実在する祖先の実パスに、未作成の末尾を付け直す。
-func resolveLiteralWorktreePath(path string) string {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		return resolved
-	}
-	if !errors.Is(err, os.ErrNotExist) || path == filepath.Dir(path) {
-		return ""
-	}
-	// リンク切れのパスを未作成のディレクトリと同じように扱わない。
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return ""
-	}
-	parent := resolveLiteralWorktreePath(filepath.Dir(path))
-	if parent == "" {
-		return ""
-	}
-	return filepath.Join(parent, filepath.Base(path))
-}
-
-// literalWorktreeSuffix は貸出先からの相対操作を残す。元の作成先を参照し得る語や展開があれば拒否する。
-// パイプは連結全体が cd の成功を待つが、改行やセミコロンは失敗時も次のコマンドを走らせる。
-func literalWorktreeSuffix(commands []compoundCommand, target string) bool {
-	basename := filepath.Base(target)
-	originalPath, err := regexp.Compile(`(?i)(^|[^[:alnum:]_.-])(?:` + regexp.QuoteMeta(basename) + `|\.\.)([^[:alnum:]_.-]|$)`)
-	if err != nil {
+// runsInRepository は、走り得るディレクトリがすべて workspace 内のリポジトリか、貸出先にあるかを返す。
+// 実在を確かめられない cwd は、hook が commandRunsInWorkspace で workspace の配下と判定済みなので受け付ける。
+func (w *worktreeAddWalker) runsInRepository(directories directorySet) bool {
+	if directories.unknown {
 		return false
 	}
-	for _, command := range commands {
-		if command.opaque || shellReservedWords[command.words[0].word.value] {
+	return !slices.ContainsFunc(directories.paths, func(path string) bool {
+		if isLeasedDirectory(path) {
 			return false
 		}
-		switch command.after {
-		case "", "&&", "|":
-		default:
-			return false
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || path == "" {
+			return path != w.location.cwd
 		}
-		for _, token := range command.words {
-			word := token.word
-			if !word.static() || word.tilde || originalPath.MatchString(word.value) {
-				return false
-			}
-			path := word.value
-			if !filepath.IsAbs(path) {
-				_, path, _ = strings.Cut(path, "=")
-			}
-			if filepath.IsAbs(path) {
-				resolved := resolveLiteralWorktreePath(path)
-				if resolved == "" || withinDirectory(strings.ToLower(target), strings.ToLower(resolved)) {
-					return false
-				}
-			}
-		}
-	}
-	return true
+		return !w.location.containsRepository(resolved)
+	})
 }
 
-func policyShellWords(tokens []policyToken) []shellWord {
-	words := make([]shellWord, 0, len(tokens))
+// executionDirectory は git worktree add を実行するディレクトリを返す。
+// relocated は git -C のために cd が必要なこと、空の directory は 1 か所に決まらないことを表す。
+func (w *worktreeAddWalker) executionDirectory(options []shellWord) (directory string, relocated bool, issue string) {
+	current := w.frame.directories
+	if len(options) == 0 {
+		if w.lost || !w.runsInRepository(current) {
+			return "", false, denyReasonWorkingDirectory
+		}
+		if len(current.paths) == 1 {
+			directory = current.paths[0]
+		}
+		return directory, false, ""
+	}
+	if len(options) > 1 {
+		return "", false, denyReasonUnsupported
+	}
+	bases := slices.Clone(current.paths)
+	if current.unknown || w.lost {
+		bases = append(bases, "")
+	}
+	for _, base := range bases {
+		if isLeasedDirectory(base) {
+			base = ""
+		}
+		resolved, issue := worktreeAddLocation{cwd: base, root: w.location.root}.repositoryDirectory(options[0])
+		if issue != "" {
+			return "", false, issue
+		}
+		if directory != "" && directory != resolved {
+			return "", false, denyReasonWorkingDirectory
+		}
+		directory = resolved
+		if physical, err := filepath.EvalSymlinks(base); err != nil || physical != resolved {
+			relocated = true
+		}
+	}
+	return directory, relocated, ""
+}
+
+// rewrite は git worktree add 1 つの範囲だけを wx new へ置き換える編集を加える。
+// パスと起点は原文のまま渡し、展開を shell に任せる。
+func (w *worktreeAddWalker) rewrite(candidate worktreeAddCandidate, tokens []policyToken) {
+	if w.redirected {
+		w.deny(denyReasonOtherRepository)
+	}
+	if candidate.issue != "" {
+		w.deny(candidate.issue)
+		return
+	}
+	arguments, issue := parseWorktreeAddArguments(candidate.arguments)
+	if arguments.help {
+		return
+	}
+	if issue != "" {
+		w.deny(issue)
+		return
+	}
+	directory, relocated, issue := w.executionDirectory(candidate.directories)
+	if issue != "" {
+		w.deny(issue)
+		return
+	}
+	var environment strings.Builder
+	for _, assignment := range candidate.assignments {
+		environment.WriteString(assignment.source + " ")
+	}
+	path, startPoint := arguments.path.source, arguments.startPoint.source
+	if startPoint == "" {
+		startPoint = "HEAD"
+	}
+	setup := ""
+	if relocated && !(arguments.path.relocatable && (arguments.startPoint.source == "" || arguments.startPoint.relocatable)) {
+		// `$PWD` やコマンド置換、ワイルドカードは cd の前に展開しないと、元のコマンドと違う値になる。
+		setup = "set -- " + path + " " + startPoint + "; "
+		path, startPoint = `"$1"`, `"$2"`
+	}
+	text := environment.String() + "wx new --link " + path + " --start-point " + startPoint
+	if relocated {
+		// サブシェルにするのは、cd を後続のコマンドと次のツール呼び出しへ持ち越させないためである。
+		text = "(" + setup + "cd " + shellSingleQuote(directory) + " && " + text + ")"
+	}
+	// 語の間に書かれたリダイレクトは、置き換えた後ろへ残す。
+	for index := 1; index < len(tokens); index++ {
+		between := strings.ReplaceAll(w.command[tokens[index-1].end:tokens[index].start], "\\\n", " ")
+		if between = strings.TrimSpace(between); between != "" {
+			text += " " + between
+		}
+	}
+	w.edits = append(w.edits, worktreeAddEdit{start: tokens[0].start, end: tokens[len(tokens)-1].end, text: text})
+	w.leased.add(arguments.path.policyWord(), directory)
+}
+
+func (w *worktreeAddWalker) shellWord(token policyToken) shellWord {
+	word := policyShellWord(token.word)
+	word.source = w.command[token.start:token.end]
+	word.relocatable = len(token.word.substitutions) == 0 && !word.globbed && !(word.expanded && strings.Contains(word.value, "PWD")) && !strings.HasPrefix(word.value, "~+") && !strings.HasPrefix(word.value, "~-")
+	return word
+}
+
+// wrapsWorktreeAdd は、別のコマンドの引数に git worktree add が渡されているかを返す。
+func wrapsWorktreeAdd(words []shellWord) bool {
+	switch filepath.Base(words[0].value) {
+	case "echo", "printf":
+		return false
+	}
+	if addsWorktree(words) {
+		return true
+	}
+	executes := slices.ContainsFunc(words, func(word shellWord) bool {
+		name := filepath.Base(word.value)
+		return nestedShellNames[name] || name == "eval" || name == "xargs"
+	})
+	return executes && slices.ContainsFunc(words, func(word shellWord) bool { return worktreeAddText.MatchString(word.value) })
+}
+
+func addsWorktree(words []shellWord) bool {
+	for index := 0; index+1 < len(words); index++ {
+		if words[index].value == "worktree" && words[index+1].value == "add" {
+			return true
+		}
+	}
+	return false
+}
+
+// substitutionAddsWorktree は置換の本文に git worktree add があるかを、入れ子の置換まで調べる。
+func substitutionAddsWorktree(tokens []policyToken) bool {
+	var words []shellWord
 	for _, token := range tokens {
+		if token.kind != policyTokenWord {
+			if len(words) > 0 && wrapsWorktreeAdd(words) {
+				return true
+			}
+			words = nil
+			continue
+		}
+		if slices.ContainsFunc(token.word.substitutions, substitutionAddsWorktree) {
+			return true
+		}
 		words = append(words, policyShellWord(token.word))
 	}
-	return words
+	return len(words) > 0 && wrapsWorktreeAdd(words)
 }
 
 func policyShellWord(word commandWord) shellWord {
 	return shellWord{value: word.value, expanded: word.expanded, quoted: word.quoted, globbed: word.globbed, tilde: word.tilde}
+}
+
+func (w shellWord) policyWord() commandWord {
+	return commandWord{value: w.value, expanded: w.expanded, quoted: w.quoted, globbed: w.globbed, tilde: w.tilde}
 }

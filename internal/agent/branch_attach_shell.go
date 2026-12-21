@@ -13,8 +13,6 @@ type commandWord struct {
 	quoted   bool
 	expanded bool
 	globbed  bool
-	// leasedDirectory はフックが生成した cd の引数にだけ付ける。
-	leasedDirectory bool
 	// tilde は語が引用されていない ~ で始まり、shell がホームへ展開し得ることを表す。
 	tilde bool
 	// substitutions は語の中の二重引用符内の `$(...)` とバッククオートの本文で、語とは別のサブシェルとして判定する。
@@ -41,7 +39,7 @@ const (
 	policyTokenRedirect
 )
 
-// start と end は command 内の語のバイト範囲で、語の token にだけ入る。
+// start と end は command 内のバイト範囲で、語と括弧の token にだけ入る。引用されていない置換は `$` の次から始まる。
 // operator は区切り・リダイレクトの原文か、引用されていない置換を開く `$(` である。
 // どちらも git worktree add を連結の中で書き換えるときに、置き換える範囲と前後の繋ぎ方を知るために使う。
 // commentlint:allow-long -- 位置と区切りの原文を持つ理由を残す
@@ -169,7 +167,7 @@ func (l *policyLexer) flush() {
 
 func (l *policyLexer) emit(kind policyTokenKind) {
 	l.flush()
-	l.tokens = append(l.tokens, policyToken{kind: kind})
+	l.tokens = append(l.tokens, policyToken{kind: kind, start: l.index, end: l.index + 1})
 }
 
 // emitSeparator は区切りを、その原文とともに出す。
@@ -295,9 +293,13 @@ func (l *policyLexer) unquoted(char byte) {
 		l.quote, l.started, l.current.quoted = char, true, true
 	case char == '$' && next == '(':
 		// `$(...)` の中身もコマンドとして読む。直前の語は展開を含むものとして閉じる。
+		if !l.started {
+			l.wordStart = l.index
+		}
 		l.write(char)
 		l.current.expanded = true
 		l.depth++
+		l.wordEnd = l.index + 1
 		l.emit(policyTokenOpen)
 		l.tokens[len(l.tokens)-1].operator = "$("
 		l.index++
@@ -388,9 +390,6 @@ func isDigits(value string) bool {
 	return true
 }
 
-// policyLeasedDirectory は解析時点では実パスがない貸出先を表す。
-const policyLeasedDirectory = "\x00"
-
 // policyGitInvocation は 1 つの git 呼び出しで、target が空なら実行先を静的に決められない。
 type policyGitInvocation struct {
 	subcommand string
@@ -407,18 +406,18 @@ type policyFrame struct {
 	piped   bool
 }
 
-// policyGitInvocations は cd とサブシェルを出現順に追い、git 呼び出しと各実行先を列挙する。
+// gitInvocations は cd とサブシェルを出現順に追い、git 呼び出しと各実行先を列挙する。
 // 実行先や構造を静的に追えない形があれば resolved=false を返す。
-func policyGitInvocations(tokens []policyToken, cwd string) (invocations []policyGitInvocation, resolved bool) {
+func (d policyDirectories) gitInvocations(tokens []policyToken, cwd string) (invocations []policyGitInvocation, resolved bool) {
 	base := resolvePolicyDirectory(commandWord{value: cwd}, string(filepath.Separator))
 	if base == "" {
 		return nil, false
 	}
-	return policyGitInvocationsFrom(tokens, base, true)
+	return d.gitInvocationsFrom(tokens, base, true)
 }
 
-// policyGitInvocationsFrom は解決済みの base から tokens を追う。base が空なら実行先を決められない呼び出しとして返す。
-func policyGitInvocationsFrom(tokens []policyToken, base string, bashContextKnown bool) (invocations []policyGitInvocation, resolved bool) {
+// gitInvocationsFrom は解決済みの base から tokens を追う。base が空なら実行先を決められない呼び出しとして返す。
+func (d policyDirectories) gitInvocationsFrom(tokens []policyToken, base string, bashContextKnown bool) (invocations []policyGitInvocation, resolved bool) {
 	logicalCWDKnown := false
 	if bashContextKnown {
 		// cd は有効な論理 PWD を引き継ぐ。表記が実パスと異なる起点からは追わない。
@@ -442,16 +441,16 @@ func policyGitInvocationsFrom(tokens []policyToken, base string, bashContextKnow
 		}
 		previous := base
 		if bashContextKnown && len(parts) > 0 {
-			if inner, ok := policyBashInvocation(parts, base, logicalCWDKnown); ok {
+			if inner, ok := d.bashInvocation(parts, base, logicalCWDKnown); ok {
 				invocations = append(invocations, inner)
 				bashContextKnown = false
 				piped = next.kind == policyTokenPipe
 				return true
 			}
 			// && なら cd の成功後にだけ子 Bash へ進む。|| などでは失敗後にも進み得る。
-			bashContextKnown = logicalCWDKnown && next.operator == "&&" && literalPolicyCDTarget(parts, base) != ""
+			bashContextKnown = logicalCWDKnown && next.operator == "&&" && d.literalCDTarget(parts, base) != ""
 		}
-		invocation, isGit, ok := policySegment(parts, &base)
+		invocation, isGit, ok := d.segment(parts, &base)
 		if ok && isGit {
 			invocations = append(invocations, invocation)
 		}
@@ -470,7 +469,7 @@ func policyGitInvocationsFrom(tokens []policyToken, base string, bashContextKnow
 		case policyTokenWord:
 			// 置換の本文はその時点の実行先で走るサブシェルで、中の cd は外へ持ち出さない。
 			for _, inner := range token.word.substitutions {
-				nested, ok := policyGitInvocationsFrom(inner, base, false)
+				nested, ok := d.gitInvocationsFrom(inner, base, false)
 				if !ok {
 					return nil, false
 				}
@@ -524,8 +523,8 @@ func policyGitInvocationsFrom(tokens []policyToken, base string, bashContextKnow
 	return invocations, true
 }
 
-// policySegment は 1 つの simple command を読み、cd なら base を動かし、git なら呼び出しを返す。
-func policySegment(parts []commandWord, base *string) (invocation policyGitInvocation, isGit, ok bool) {
+// segment は 1 つの simple command を読み、cd なら base を動かし、git なら呼び出しを返す。
+func (d policyDirectories) segment(parts []commandWord, base *string) (invocation policyGitInvocation, isGit, ok bool) {
 	if len(parts) == 0 {
 		return policyGitInvocation{}, false, true
 	}
@@ -570,10 +569,8 @@ func policySegment(parts []commandWord, base *string) (invocation policyGitInvoc
 		if valueIndex >= len(parts) || strings.HasPrefix(parts[valueIndex].value, "-") {
 			return policyGitInvocation{}, false, false
 		}
-		if parts[valueIndex].leasedDirectory {
-			*base = policyLeasedDirectory
-		} else if *base != "" {
-			*base = resolvePolicyDirectory(parts[valueIndex], *base)
+		if *base != "" {
+			*base = d.resolve(parts[valueIndex], *base)
 		}
 		return policyGitInvocation{}, false, true
 	}
@@ -581,7 +578,7 @@ func policySegment(parts []commandWord, base *string) (invocation policyGitInvoc
 		if part.value != "git" && !strings.HasSuffix(part.value, "/git") {
 			continue
 		}
-		invocation, ok := parsePolicyGitInvocation(parts[index+1:], *base)
+		invocation, ok := d.parseGitInvocation(parts[index+1:], *base)
 		if !ok {
 			return policyGitInvocation{}, false, false
 		}
@@ -597,10 +594,10 @@ func policySegment(parts []commandWord, base *string) (invocation policyGitInvoc
 	return policyGitInvocation{}, false, true
 }
 
-// parsePolicyGitInvocation は git の大域オプションを読み、-C を重ねた実行先と subcommand を返す。
+// parseGitInvocation は git の大域オプションを読み、-C を重ねた実行先と subcommand を返す。
 // 実行先だけが決められない場合も subcommand は返し、対象外の subcommand まで deny しないようにする。
 // --git-dir と --work-tree は実行先の判定を無効にするので ok=false を返す。
-func parsePolicyGitInvocation(args []commandWord, base string) (policyGitInvocation, bool) {
+func (d policyDirectories) parseGitInvocation(args []commandWord, base string) (policyGitInvocation, bool) {
 	target := base
 	index := 0
 	for index < len(args) {
@@ -611,7 +608,7 @@ func parsePolicyGitInvocation(args []commandWord, base string) (policyGitInvocat
 				return policyGitInvocation{}, false
 			}
 			if option == "-C" && target != "" {
-				target = resolvePolicyDirectory(args[index+1], target)
+				target = d.resolve(args[index+1], target)
 			}
 			index += 2
 			continue
@@ -619,7 +616,7 @@ func parsePolicyGitInvocation(args []commandWord, base string) (policyGitInvocat
 			if target != "" {
 				path := args[index]
 				path.value = option[2:]
-				target = resolvePolicyDirectory(path, target)
+				target = d.resolve(path, target)
 			}
 		case strings.HasPrefix(option, "--git-dir") || strings.HasPrefix(option, "--work-tree"):
 			return policyGitInvocation{}, false

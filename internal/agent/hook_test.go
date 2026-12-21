@@ -449,8 +449,8 @@ func TestDirectHookDecidesWithoutContactingTheDaemon(t *testing.T) {
 			if decoded.HookSpecificOutput.PermissionDecision != "allow" {
 				t.Fatalf("permissionDecision=%q, want allow", decoded.HookSpecificOutput.PermissionDecision)
 			}
-			if got := string(decoded.HookSpecificOutput.UpdatedInput["command"]); got != `"wx new"` {
-				t.Fatalf("rewritten command=%s, want wx new", got)
+			if got := string(decoded.HookSpecificOutput.UpdatedInput["command"]); got != `"wx new --link ../x --start-point HEAD"` {
+				t.Fatalf("rewritten command=%s, want wx new --link", got)
 			}
 		})
 	}

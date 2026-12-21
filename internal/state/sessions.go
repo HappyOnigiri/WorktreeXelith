@@ -20,6 +20,10 @@ type Session struct {
 	// 随伴 client を表す ClientPID とは別に持つ。終了要求に応答できる相手ではないため、
 	// wx clear --all の即時返却・wx release の拒否・lease.ttl 掃引の判定には使わない。
 	LeaseOwnerPID int
+	// LeaseLinkPath は wx new --link が貸出先への symlink を置く絶対パスで、後始末が済むと空になる。
+	LeaseLinkPath string
+	// LeaseLinkTarget はその symlink が指す貸出先の絶対パスで、LeaseLinkPath と一緒に記録する。
+	LeaseLinkTarget string
 }
 
 // LeaseKind の値。agent は既存の agent 起動で、既定値でもある。
@@ -31,13 +35,13 @@ const (
 )
 
 // sessionColumns は full-row の session read 全てで共有する column list である。
-const sessionColumns = `id,COALESCE(workspace_id,''),slot_id,COALESCE(parent_session_id,''),state,agent_kind,COALESCE(agent_session_id,''),COALESCE(pending_agent_session_id,''),lease_kind,COALESCE(lease_expires_at,''),COALESCE(lease_owner_session_id,''),COALESCE(client_pid,0),COALESCE(agent_pid,0),COALESCE(lease_owner_pid,0),session_token_hash,created_at,COALESCE(released_at,''),COALESCE(archived_at,''),COALESCE(expires_at,'')`
+const sessionColumns = `id,COALESCE(workspace_id,''),slot_id,COALESCE(parent_session_id,''),state,agent_kind,COALESCE(agent_session_id,''),COALESCE(pending_agent_session_id,''),lease_kind,COALESCE(lease_expires_at,''),COALESCE(lease_owner_session_id,''),COALESCE(client_pid,0),COALESCE(agent_pid,0),COALESCE(lease_owner_pid,0),COALESCE(lease_link_path,''),COALESCE(lease_link_target,''),session_token_hash,created_at,COALESCE(released_at,''),COALESCE(archived_at,''),COALESCE(expires_at,'')`
 
 // sessionInsertColumns と sessionInsertPlaceholders は session の新規登録で共有する。
 // 貸出属性の列を足し忘れた登録経路が残らないよう、列名と placeholder を1か所で持つ。
 const (
-	sessionInsertColumns      = `id,workspace_id,slot_id,parent_session_id,state,agent_kind,lease_kind,lease_expires_at,lease_owner_session_id,client_pid,lease_owner_pid,session_token_hash,requested_branch_spec,created_at,pending_agent_session_id`
-	sessionInsertPlaceholders = `?,?,?,?,?,?,?,?,?,?,?,?,?,?,?`
+	sessionInsertColumns      = `id,workspace_id,slot_id,parent_session_id,state,agent_kind,lease_kind,lease_expires_at,lease_owner_session_id,client_pid,lease_owner_pid,lease_link_path,lease_link_target,session_token_hash,requested_branch_spec,created_at,pending_agent_session_id`
+	sessionInsertPlaceholders = `?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?`
 )
 
 // sessionInsertArgs は sessionInsertColumns と同じ順で登録引数を組む。
@@ -50,7 +54,7 @@ func sessionInsertArgs(session Session, createdAt string) []any {
 	return []any{
 		session.ID, nullString(session.WorkspaceID), session.SlotID, nullString(session.ParentSessionID), session.State, session.AgentKind,
 		kind, nullString(session.LeaseExpiresAt), nullString(session.LeaseOwnerSessionID),
-		session.ClientPID, session.LeaseOwnerPID, session.TokenHash, "", createdAt, nullString(session.PendingAgentSessionID),
+		session.ClientPID, session.LeaseOwnerPID, nullString(session.LeaseLinkPath), nullString(session.LeaseLinkTarget), session.TokenHash, "", createdAt, nullString(session.PendingAgentSessionID),
 	}
 }
 
@@ -173,7 +177,7 @@ func scanSession(row *sql.Row) (Session, error) {
 	var x Session
 	err := row.Scan(&x.ID, &x.WorkspaceID, &x.SlotID, &x.ParentSessionID, &x.State, &x.AgentKind, &x.AgentSessionID, &x.PendingAgentSessionID,
 		&x.LeaseKind, &x.LeaseExpiresAt, &x.LeaseOwnerSessionID,
-		&x.ClientPID, &x.AgentPID, &x.LeaseOwnerPID, &x.TokenHash, &x.CreatedAt, &x.ReleasedAt, &x.ArchivedAt, &x.ExpiresAt)
+		&x.ClientPID, &x.AgentPID, &x.LeaseOwnerPID, &x.LeaseLinkPath, &x.LeaseLinkTarget, &x.TokenHash, &x.CreatedAt, &x.ReleasedAt, &x.ArchivedAt, &x.ExpiresAt)
 	return x, err
 }
 

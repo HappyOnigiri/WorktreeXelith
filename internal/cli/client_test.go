@@ -45,6 +45,8 @@ type launcherHandler struct {
 	waitReadyErr error
 	// waitReadyHook は準備待ちを止める点である。nil なら即座に成功を返す。
 	waitReadyHook func(context.Context) error
+	// confirmLinkErr は symlink の確認を失敗させる点である。nil なら成功を返す。
+	confirmLinkErr error
 	// releaseReasons は Release 要求の reason を順に保持する。中断時の返却理由を検査する。
 	releaseReasons []string
 	// prepareTimings は PrepareTimings の応答を差し替える点である。nil なら既定の応答を返し、内訳なしとして扱われる。
@@ -110,6 +112,10 @@ func (h *launcherHandler) Handle(ctx context.Context, method string, raw json.Ra
 			return nil, waitReadyHook(ctx)
 		}
 		return map[string]bool{"ok": true}, nil
+	case "ConfirmLeaseLink":
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return map[string]bool{"ok": true}, h.confirmLinkErr
 	case "LeaseProgress":
 		h.mu.Lock()
 		defer h.mu.Unlock()

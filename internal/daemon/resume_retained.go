@@ -115,7 +115,7 @@ func (m *Manager) tryRetainedResume(ctx context.Context, old state.Session, w di
 		ID: id, SlotID: slot.ID, WorkspaceID: old.WorkspaceID, ParentSessionID: old.ID,
 		AgentKind: agent, ClientPID: pid, TokenHash: state.HashToken(token), PendingAgentSessionID: opts.AgentSessionID,
 	}
-	m.applyLeaseAttrs(&session, opts.Lease)
+	m.applyLeaseAttrs(&session, opts.Lease, path)
 	leased, err := m.store.LeaseRetainedSnapshot(ctx, session, archivedAfter())
 	if err != nil || !leased {
 		m.releaseLease(id)

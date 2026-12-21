@@ -46,7 +46,7 @@ func (m *Manager) leaseMatchingReady(ctx context.Context, w discovery.Workspace,
 		sessionState = "STARTING"
 	}
 	session := state.Session{ID: ready.ID, WorkspaceID: string(w.ID), SlotID: ready.ID, State: sessionState, AgentKind: agent, ClientPID: pid, TokenHash: state.HashToken(token)}
-	m.applyLeaseAttrs(&session, attrs)
+	m.applyLeaseAttrs(&session, attrs, leasePathValue)
 	if err := m.retainLease(session.ID, leasePathValue); err != nil {
 		return Lease{}, false, err
 	}
@@ -279,7 +279,7 @@ func (m *Manager) leaseUpdatingStandby(ctx context.Context, w discovery.Workspac
 		return Lease{}, false, err
 	}
 	session := state.Session{ID: slot.ID, WorkspaceID: string(w.ID), SlotID: slot.ID, State: "STARTING", AgentKind: agent, ClientPID: pid, TokenHash: state.HashToken(token)}
-	m.applyLeaseAttrs(&session, attrs)
+	m.applyLeaseAttrs(&session, attrs, leasePathValue)
 	if err := m.retainLease(session.ID, leasePathValue); err != nil {
 		return Lease{}, false, err
 	}

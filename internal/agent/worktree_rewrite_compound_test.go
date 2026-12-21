@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,317 +28,133 @@ func compoundFixture(t *testing.T) (root, outside string) {
 	return root, outside
 }
 
-// TestClassifyWorktreeAddCommandRewritesCompound は、変数または直後の cd に貸出先を渡し、
-// 残りの文字列をそのまま残すことを確認する。
+// TestClassifyWorktreeAddCommandRewritesCompound は、連結の中の git worktree add だけをその場で置き換え、
+// 前後のコマンドを原文のまま残すことを確認する。
 func TestClassifyWorktreeAddCommandRewritesCompound(t *testing.T) {
 	root, _ := compoundFixture(t)
 	server := filepath.Join(root, "server")
-	oid := "3139d393c8470d47e7cf30810580acad50a907e7"
-	nested := filepath.Join(root, "web", "server")
-	if err := os.MkdirAll(filepath.Join(nested, ".git"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("server", filepath.Join(root, "server-link")); err != nil {
-		t.Fatal(err)
-	}
+	inServer := "(cd '" + server + "' && "
 	tests := []struct {
 		name, cwd, command, rewrite string
 	}{
-		{
-			name:    "literal path",
-			cwd:     server,
-			command: `git worktree add x && cd x`,
-			rewrite: `wx_worktree_path=$(` + compoundCDPATHGuard + `wx new) && echo "wx_worktree_path=$wx_worktree_path" && cd -- "$wx_worktree_path"`,
-		},
-		{
-			name:    "literal path with a continued line",
-			cwd:     server,
-			command: "git worktree add x &&\n  cd ./x &&\n  cat marker",
-			rewrite: "wx_worktree_path=$(wx new) && echo \"wx_worktree_path=$wx_worktree_path\" && cd -- \"$wx_worktree_path\" &&\n  cat marker",
-		},
-		{
-			name:    "quoted path and repository option",
-			cwd:     root,
-			command: `git -C server worktree add --detach 'new tree' origin/main && cd -- "./server/new tree" && cat file 2>/dev/null | head`,
-			rewrite: `wx_worktree_path=$(cd '` + server + `' && wx new --branch main) && echo "wx_worktree_path=$wx_worktree_path" && cd -- "$wx_worktree_path" && cat file 2>/dev/null | head`,
-		},
-		{
-			name:    "repository symlink and missing target parents",
-			cwd:     root,
-			command: `git -C server-link worktree add new/x && cd ./server-link/new/x`,
-			rewrite: `wx_worktree_path=$(cd '` + server + `' && wx new) && echo "wx_worktree_path=$wx_worktree_path" && cd -- "$wx_worktree_path"`,
-		},
-		{
-			name:    "command cd before a relative repository option",
-			cwd:     root,
-			command: `command -p -- cd web && git -C server worktree add /tmp/x && cd /tmp/x`,
-			rewrite: `command -p -- cd web && wx_worktree_path=$(cd '` + nested + `' && wx new) && echo "wx_worktree_path=$wx_worktree_path" && cd -- "$wx_worktree_path"`,
-		},
-		{
-			name:    "cd into a repository before the candidate",
-			cwd:     root,
-			command: "cd " + server + "; WT=" + root + "/worktrees/server-review-fix-pr-11534; git worktree add --detach \"$WT\" " + oid + " && cd $WT && cat test",
-			rewrite: "cd " + server + "; WT=" + root + "/worktrees/server-review-fix-pr-11534; WT=$(wx new --commit " + oid + `) && echo "WT=$WT" && cd $WT && cat test`,
-		},
-		{
-			name:    "directory option after a pipeline",
-			cwd:     root,
-			command: "git -C server fetch origin -q 2>&1 | tail -2; ls worktrees 2>/dev/null; WT=" + root + "/worktrees/server-check; git -C server worktree add --detach \"$WT\" 31e62bf37726",
-			rewrite: "git -C server fetch origin -q 2>&1 | tail -2; ls worktrees 2>/dev/null; WT=" + root + "/worktrees/server-check; WT=$(cd '" + server + `' && wx new --commit 31e62bf37726) && echo "WT=$WT"`,
-		},
-		{
-			name:    "command substitution before the candidate",
-			cwd:     server,
-			command: `WT=$(mktemp -d) && git worktree add --detach "$WT" origin/main && cd "$WT" && make test`,
-			rewrite: `WT=$(mktemp -d) && WT=$(wx new --branch main) && echo "WT=$WT" && cd "$WT" && make test`,
-		},
-		{
-			name:    "braced variable",
-			cwd:     server,
-			command: `git worktree add -q --detach ${W} HEAD && ls ${W}`,
-			rewrite: `W=$(wx new) && echo "W=$W" && ls ${W}`,
-		},
-		{
-			name:    "workspace root then directory option",
-			cwd:     server,
-			command: `cd .. && git -C server worktree add "$WT" ` + oid + ` && cd "$WT"`,
-			rewrite: `cd .. && WT=$(cd '` + server + `' && wx new --commit ` + oid + `) && echo "WT=$WT" && cd "$WT"`,
-		},
-		{
-			name:    "dot as an argument",
-			cwd:     server,
-			command: `ls . && git worktree add "$WT" HEAD && cd "$WT"`,
-			rewrite: `ls . && WT=$(wx new) && echo "WT=$WT" && cd "$WT"`,
-		},
-		{
-			name:    "heredoc after the candidate",
-			cwd:     server,
-			command: "git worktree add \"$WT\" HEAD && cat <<'EOF'\nnote\nEOF",
-			rewrite: "WT=$(wx new) && echo \"WT=$WT\" && cat <<'EOF'\nnote\nEOF",
-		},
+		{"pipe and branch creation", root, "cd " + server + " && git worktree add -b B /tmp/P origin/B 2>&1 | tail -5", "cd " + server + " && wx new --link /tmp/P --start-point origin/B 2>&1 | tail -5"},
+		{"later commands in the original path", server, "git fetch -q\ngit worktree add --detach /tmp/P origin/main 2>&1 | tail -3\ncd /tmp/P && git merge origin/x", "git fetch -q\nwx new --link /tmp/P --start-point origin/main 2>&1 | tail -3\ncd /tmp/P && git merge origin/x"},
+		{"semicolon", server, `git worktree add x; cd x`, `wx new --link x --start-point HEAD; cd x`},
+		{"or", server, `git worktree add x || exit 1`, `wx new --link x --start-point HEAD || exit 1`},
+		{"background", server, `git worktree add x & wait`, `wx new --link x --start-point HEAD & wait`},
+		{"assigned path", server, `WT=$(mktemp -d)/wt; git worktree add "$WT" "$REV" && cd "$WT"`, `WT=$(mktemp -d)/wt; wx new --link "$WT" --start-point "$REV" && cd "$WT"`},
+		{"subshell", root, `true && (cd server && git worktree add x)`, `true && (cd server && wx new --link x --start-point HEAD)`},
+		{"subshell cd does not leak", server, `(cd /) && git worktree add x`, `(cd /) && wx new --link x --start-point HEAD`},
+		{"background cd does not leak", server, `cd / & git worktree add x`, `cd / & wx new --link x --start-point HEAD`},
+		{"condition", server, `if ! git worktree add x; then echo failed; fi`, `if ! wx new --link x --start-point HEAD; then echo failed; fi`},
+		{"loop", server, `for b in a b; do git worktree add -b "$b" "../$b" "origin/$b"; done`, `for b in a b; do wx new --link "../$b" --start-point "origin/$b"; done`},
+		{"case", server, `case $1 in a) git worktree add x;; (b) echo;; esac; git worktree add y`, `case $1 in a) wx new --link x --start-point HEAD;; (b) echo;; esac; wx new --link y --start-point HEAD`},
+		{"group after a failed cd", root, `cd server || { echo missing; exit 1; }; git worktree add "$WT"`, `cd server || { echo missing; exit 1; }; wx new --link "$WT" --start-point HEAD`},
+		{"two candidates", server, `git worktree add a HEAD && git worktree add b HEAD~1`, `wx new --link a --start-point HEAD && wx new --link b --start-point HEAD~1`},
+		{"candidate inside an earlier worktree", server, `git worktree add ../a && cd ../a && git worktree add ../b`, `wx new --link ../a --start-point HEAD && cd ../a && wx new --link ../b --start-point HEAD`},
+		{"candidate after a heredoc", server, "git worktree add a; cat <<'EOF'\ngit worktree add no\nEOF\ngit worktree add b", "wx new --link a --start-point HEAD; cat <<'EOF'\ngit worktree add no\nEOF\nwx new --link b --start-point HEAD"},
+		{"process substitution", server, `git worktree add x > >(tee log) && ls`, `wx new --link x --start-point HEAD > >(tee log) && ls`},
+		{"unrelated shell", server, `git worktree add x && bash ./setup.sh`, `wx new --link x --start-point HEAD && bash ./setup.sh`},
+		{"repository option", root, `git -C server fetch | tail -2; git -C server worktree add ../x main && ls`, `git -C server fetch | tail -2; ` + inServer + `wx new --link ../x --start-point main) && ls`},
+		{"repository option with a variable", root, `LC_ALL=C git -C server worktree add "$WT" 2>&1`, inServer + `LC_ALL=C wx new --link "$WT" --start-point HEAD) 2>&1`},
+		{"repository option with a value that depends on the directory", root, `git -C server worktree add "$PWD/x" "$(git rev-parse HEAD)"`, `(set -- "$PWD/x" "$(git rev-parse HEAD)"; cd '` + server + `' && wx new --link "$1" --start-point "$2")`},
+		{"repository option with a glob", root, `git -C server worktree add ../wt-* main`, `(set -- ../wt-* main; cd '` + server + `' && wx new --link "$1" --start-point "$2")`},
+		{"literal repository option after an unknown cd", root, "cd \"$X\"; git -C " + server + " worktree add /tmp/x", "cd \"$X\"; " + inServer + "wx new --link /tmp/x --start-point HEAD)"},
+		{"command cd", root, `command -p -- cd server && git worktree add x`, `command -p -- cd server && wx new --link x --start-point HEAD`},
+		{"mentioned in echo", server, `git worktree add x && echo git worktree add done`, `wx new --link x --start-point HEAD && echo git worktree add done`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			verdict := classifyWorktreeAddCommand(t.Context(), test.command, worktreeAddLocation{cwd: test.cwd, root: root})
-			if verdict.decision != worktreeAddRewrite || !verdict.compound || verdict.command != test.rewrite {
-				t.Fatalf("verdict=(decision=%d compound=%v command=%q reason=%q), want %q", verdict.decision, verdict.compound, verdict.command, verdict.reason, test.rewrite)
+			verdict := classifyWorktreeAddCommand(test.command, worktreeAddLocation{cwd: test.cwd, root: root})
+			if verdict.command != test.rewrite {
+				t.Fatalf("verdict=(decision=%d command=%q reason=%q), want %q", verdict.decision, verdict.command, verdict.reason, test.rewrite)
 			}
 		})
 	}
 }
 
-// TestClassifyWorktreeAddCommandKeepsUnsafeCompoundsDenied は、失敗時の後続・実行先・残る worktree 作成を
-// 静的に決められない連結を、書き換えずに拒否することを確認する。
-func TestClassifyWorktreeAddCommandKeepsUnsafeCompoundsDenied(t *testing.T) {
+// TestClassifyWorktreeAddCommandKeepsUnresolvedFormsDenied は、実行先のリポジトリを決められない形と、
+// 別の shell やコマンドに包まれた形を拒否することを確認する。
+func TestClassifyWorktreeAddCommandKeepsUnresolvedFormsDenied(t *testing.T) {
 	root, outside := compoundFixture(t)
 	server := filepath.Join(root, "server")
-	target := filepath.Join(root, "sandbox")
-	alias := filepath.Join(root, "shortcut")
-	if err := os.Symlink(target, alias); err != nil {
-		t.Fatal(err)
-	}
-	presentTarget := filepath.Join(root, "present-tree")
-	if err := os.Mkdir(presentTarget, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	presentAlias := filepath.Join(root, "present-link")
-	if err := os.Symlink(presentTarget, presentAlias); err != nil {
-		t.Fatal(err)
-	}
+	elsewhere := filepath.Join(outside, "repo")
 	tests := []struct {
-		name, cwd, command string
+		name, cwd, command, reason string
 	}{
-		{name: "cd out of the workspace", cwd: root, command: "cd " + filepath.Join(outside, "repo") + ` && WT=/tmp/x && git worktree add --detach "$WT" 3139d39`},
-		{name: "cd to an expanded directory", cwd: root, command: `cd "$REPO" && git worktree add "$WT" HEAD && cd "$WT"`},
-		{name: "relative cd without cwd", cwd: "", command: `cd server && git worktree add "$WT" HEAD`},
-		{name: "cd to a directory outside any repository", cwd: server, command: `cd .. && git worktree add "$WT" HEAD`},
-		{name: "conditional cd followed by semicolon", cwd: root, command: `test -d server && cd server; git worktree add "$WT" HEAD && cd "$WT"`},
-		{name: "cd after or", cwd: root, command: `false || cd server && git worktree add "$WT" HEAD`},
-		{name: "pipe after the candidate", cwd: server, command: `git worktree add --detach "$WT" 3139d39 2>&1 | tail -1 && cd "$WT"`},
-		{name: "semicolon after the candidate", cwd: server, command: `git worktree add --detach "$WT" 3139d39; cd "$WT"`},
-		{name: "or before the candidate", cwd: server, command: `false || git worktree add "$WT" HEAD && cd "$WT"`},
-		{name: "literal path without cd", cwd: server, command: `git worktree add x && ls`},
-		{name: "different literal path", cwd: server, command: `git worktree add x && cd y`},
-		{name: "literal path from a workspace root outside any repository", cwd: root, command: `git worktree add x && cd ./x`},
-		{name: "different bases with git -C", cwd: root, command: `git -C server worktree add x && cd x`},
-		{name: "literal path with semicolon", cwd: server, command: `git worktree add x; cd x`},
-		{name: "duplicate operator before cd", cwd: server, command: `git worktree add x && && cd x`},
-		{name: "semicolon after cd", cwd: server, command: `git worktree add x && cd x; pwd`},
-		{name: "or after suffix", cwd: server, command: `git worktree add x && cd x && true || pwd`},
-		{name: "newline after suffix", cwd: server, command: "git worktree add x && cd x && true\npwd"},
-		{name: "literal path reused in argument", cwd: server, command: `git worktree add /tmp/x && cd /tmp/x && tool --path=/tmp/x/file`},
-		{name: "literal path reused with different case", cwd: server, command: `git worktree add /tmp/old-tree && cd /tmp/old-tree && cat /tmp/OLD-TREE/file`},
-		{name: "literal path reached through dangling symlink", cwd: server, command: "git worktree add " + target + " && cd " + target + " && cat " + alias + "/marker"},
-		{name: "literal path reached through redirect symlink", cwd: server, command: "git worktree add " + presentTarget + " && cd " + presentTarget + " && echo note >" + presentAlias + "/marker"},
-		{name: "literal path reused in redirect", cwd: server, command: `git worktree add /tmp/x && cd /tmp/x && echo yes >/tmp/x/file`},
-		{name: "literal path hidden in heredoc", cwd: server, command: "git worktree add x && cd x && cat <<'EOF'\nx\nEOF"},
-		{name: "literal path through expansion", cwd: server, command: `git worktree add x && cd x && cat "$OLDPWD/x"`},
-		{name: "glob in path", cwd: server, command: `git worktree add x* && cd x*`},
-		{name: "assignment name already in use", cwd: server, command: `wx_worktree_path=other; git worktree add x && cd x`},
-		{name: "path built from a variable", cwd: server, command: `git worktree add --detach $S/wt 3139d39 && cd $S/wt`},
-		{name: "reserved variable", cwd: server, command: `git worktree add "$HOME" HEAD && ls`},
-		{name: "subshell around the candidate", cwd: server, command: `(git worktree add "$WT" HEAD) && cd "$WT"`},
-		{name: "subshell with cd", cwd: root, command: `true && (cd server && git worktree add "$WT" HEAD)`},
-		{name: "control flow before the candidate", cwd: server, command: `for d in a; do :; done; git worktree add "$WT" HEAD && cd "$WT"`},
-		{name: "two candidates", cwd: server, command: `git worktree add "$A" HEAD && git worktree add "$B" HEAD`},
-		{name: "candidate in a substitution", cwd: server, command: `git worktree add "$WT" HEAD && echo "$(git worktree add y)"`},
-		{name: "candidate behind a heredoc", cwd: server, command: "git worktree add \"$WT\" HEAD && cat <<'EOF'\nnote\nEOF\ngit worktree add y"},
-		{name: "eval after the candidate", cwd: server, command: `git worktree add "$WT" HEAD && eval "$NEXT"`},
-		{name: "nested shell after the candidate", cwd: server, command: `git worktree add "$WT" HEAD && sh -c 'git worktree add y'`},
-		{name: "nested shell behind env", cwd: server, command: `git worktree add "$WT" HEAD && env FOO=1 sh -c 'git worktree add y'`},
-		{name: "nested shell behind sudo", cwd: server, command: `git worktree add "$WT" HEAD && sudo -u me bash -c 'make'`},
-		{name: "candidate behind nohup", cwd: server, command: `git worktree add "$WT" HEAD && nohup git worktree add y HEAD`},
-		{name: "candidate behind env", cwd: server, command: `git worktree add "$WT" HEAD && env GIT_DIR=/other git worktree add y`},
-		{name: "source with a dot", cwd: server, command: `. ./env.sh && git worktree add "$WT" HEAD`},
-		{name: "branch creation", cwd: server, command: `git worktree add -b topic "$WT" HEAD && cd "$WT"`},
-		{name: "directory option outside the workspace", cwd: server, command: "git -C " + filepath.Join(outside, "repo") + ` worktree add "$WT" HEAD && cd "$WT"`},
-		{name: "redirect on the candidate", cwd: server, command: `git worktree add "$WT" HEAD >/dev/null && cd "$WT"`},
+		{"cd out of the workspace", root, "cd " + elsewhere + ` && git worktree add "$WT" 3139d39`, denyReasonWorkingDirectory},
+		{"cd to an expanded directory", root, `cd "$REPO" && git worktree add "$WT"`, denyReasonWorkingDirectory},
+		{"bare cd", server, `cd && git worktree add x`, denyReasonWorkingDirectory},
+		{"relative cd without cwd", "", `cd server && git worktree add "$WT"`, denyReasonWorkingDirectory},
+		{"cd to a directory outside any repository", server, `cd .. && git worktree add "$WT"`, denyReasonWorkingDirectory},
+		{"cwd outside any repository", root, `git worktree add x`, denyReasonWorkingDirectory},
+		{"conditional cd out of the workspace", server, "true && cd " + elsewhere + "; git worktree add x", denyReasonWorkingDirectory},
+		{"cd out of the workspace after or", server, "false || cd " + elsewhere + "; git worktree add x", denyReasonWorkingDirectory},
+		{"cd out of the workspace in a condition", server, "if true; then cd " + elsewhere + "; fi; git worktree add x", denyReasonWorkingDirectory},
+		{"cd out of the workspace in a pipe", server, "cd " + elsewhere + " | cat; git worktree add x", denyReasonWorkingDirectory},
+		{"cd out of the workspace in the next iteration", server, "for b in a b; do git worktree add $b; cd " + elsewhere + "; done", denyReasonWorkingDirectory},
+		{"function body", server, `add() { git worktree add x; }; add`, denyReasonWorkingDirectory},
+		{"function keyword", server, `git worktree add a; function add { git worktree add x; }; add`, denyReasonWrapped},
+		{"pushd", root, `pushd server && git worktree add x`, denyReasonWorkingDirectory},
+		{"source with a dot", server, `. ./env.sh && git worktree add "$WT"`, denyReasonWorkingDirectory},
+		{"ambiguous repository option", root, `true && cd web; git -C ../server worktree add x`, denyReasonDirectory},
+		{"directory option outside the workspace", server, "git -C " + elsewhere + " worktree add x && ls", denyReasonDirectory},
+		{"candidate in a substitution", server, `git worktree add a && echo "$(git worktree add y)"`, denyReasonWrapped},
+		{"candidate in an unquoted substitution", server, `X=$(git worktree add y)`, denyReasonWrapped},
+		{"candidate in a nested substitution", server, `git worktree add a $(echo $(git worktree add y))`, denyReasonWrapped},
+		{"array", server, `cmd=(git worktree add y); "${cmd[@]}"`, denyReasonWrapped},
+		{"nested shell after the candidate", server, `git worktree add a && sh -c 'git worktree add y'`, denyReasonWrapped},
+		{"nested shell behind env", server, `git worktree add a && env FOO=1 sh -c 'git worktree add y'`, denyReasonWrapped},
+		{"eval of the candidate", server, `git worktree add a && eval 'git worktree add y'`, denyReasonWrapped},
+		{"heredoc for a nested shell", server, "git worktree add a && bash <<'EOF'\ngit worktree add y\nEOF", denyReasonWrapped},
+		{"candidate behind nohup", server, `git worktree add a && nohup git worktree add y HEAD`, denyReasonWrapped},
+		{"candidate behind xargs", server, `git worktree add a; echo y | xargs git worktree add`, denyReasonWrapped},
+		{"one unsupported candidate", server, `git worktree add a && git worktree add --orphan b`, denyReasonOrphan},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			verdict := classifyWorktreeAddCommand(t.Context(), test.command, worktreeAddLocation{cwd: test.cwd, root: root})
-			if verdict.decision != worktreeAddDeny || verdict.reason != denyReasonCompound {
-				t.Fatalf("verdict=(decision=%d command=%q reason=%q), want a compound deny", verdict.decision, verdict.command, verdict.reason)
+			verdict := classifyWorktreeAddCommand(test.command, worktreeAddLocation{cwd: test.cwd, root: root})
+			if verdict.decision != worktreeAddDeny || verdict.reason != test.reason {
+				t.Fatalf("verdict=(decision=%d command=%q reason=%q), want deny %q", verdict.decision, verdict.command, verdict.reason, test.reason)
 			}
 		})
 	}
 }
 
-// TestPreToolUseDecisionRunsLiteralWorktreeChain は、貸出成功時だけ後続が貸出先で走ることを Bash で確認する。
-func TestPreToolUseDecisionRunsLiteralWorktreeChain(t *testing.T) {
+// TestPreToolUseDecisionRunsRewrittenCommand は、書き換え後の command が元の引数を wx new へ渡し、
+// 後続のコマンドが元のパスを使えることを Bash で確認する。
+func TestPreToolUseDecisionRunsRewrittenCommand(t *testing.T) {
 	root, _ := compoundFixture(t)
 	server := filepath.Join(root, "server")
 	leased := filepath.Join(root, "lease with space")
 	if err := os.Mkdir(leased, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(leased, "marker"), []byte("inside lease\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	payload, err := json.Marshal(map[string]any{
-		"cwd": root, "tool_input": map[string]string{
-			"command": `git -C server worktree add --detach x origin/main && cd server/x && pwd && cat marker`,
-		},
-	})
+	payload, err := json.Marshal(map[string]any{"cwd": root, "tool_input": map[string]string{
+		"command": `git -C server worktree add -b topic "$PWD/new tree" "$(printf %s origin/main)" 2>&1 | cat; cd "new tree" && pwd -P`,
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	output, ok := preToolUseDecision(t.Context(), payload, root, true)
-	if !ok || output.HookSpecificOutput.PermissionDecision != "allow" {
+	if !ok || output.HookSpecificOutput.PermissionDecision != "allow" || output.HookSpecificOutput.AdditionalContext != rewriteContext {
 		t.Fatalf("hook decision = %+v, want allow", output.HookSpecificOutput)
 	}
 	var rewritten string
 	if err := json.Unmarshal(output.HookSpecificOutput.UpdatedInput["command"], &rewritten); err != nil {
 		t.Fatal(err)
 	}
-	stub := `wx() {
-		printf '%s %s\n' "$PWD" "$*" >&2
-		printf '%s\n' "$WX_TEST_LEASE"
-		return "$WX_TEST_EXIT"
+	stub := "wx() { printf '%s|' \"$PWD\" \"$@\"; echo; ln -s \"$WX_TEST_LEASE\" \"$3\"; }\n"
+	cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", stub+rewritten)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "BASH_ENV=", "PWD="+root, "WX_TEST_LEASE="+leased)
+	got, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Bash error = %v output=%q", err, got)
 	}
-	`
-	wantCall := server + " new --branch main\n"
-	for _, tc := range []struct {
-		name, leaseStatus, cdpath, output string
-		exitCode                          int
-	}{
-		{"success", "0", "", wantCall + "wx_worktree_path=" + leased + "\n" + leased + "\ninside lease\n", 0},
-		{"empty CDPATH components", "0", "::", wantCall + "wx_worktree_path=" + leased + "\n" + leased + "\ninside lease\n", 0},
-		{"failure", "27", "", wantCall, 27},
-		{"CDPATH search", "0", root, "wx: CDPATH may change the cd destination; retry with an absolute or ./-prefixed cd path.\n", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), "/bin/bash", "-c", stub+rewritten)
-			cmd.Dir = root
-			cmd.Env = append(os.Environ(), "BASH_ENV=", "WX_TEST_LEASE="+leased, "WX_TEST_EXIT="+tc.leaseStatus, "CDPATH="+tc.cdpath)
-			got, err := cmd.CombinedOutput()
-			var exit *exec.ExitError
-			if tc.exitCode == 0 {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if !errors.As(err, &exit) || exit.ExitCode() != tc.exitCode {
-				t.Fatalf("Bash error = %v, want exit %d", err, tc.exitCode)
-			}
-			if string(got) != tc.output {
-				t.Fatalf("Bash output = %q, want %q", got, tc.output)
-			}
-		})
-	}
-}
-
-// TestLiteralWorktreeCompoundPreservesExplicitHead は貸出元の HEAD が既定ブランチと異なる場合を確認する。
-func TestLiteralWorktreeCompoundPreservesExplicitHead(t *testing.T) {
-	fixture := newBranchPolicyFixture(t)
-	fixtureGit(t, fixture.detached, "commit", "-q", "--allow-empty", "-m", "detached commit")
-	detached := literalWorktreeHead(t.Context(), fixture.detached)
-	if detached == "" || detached == literalWorktreeHead(t.Context(), fixture.main) {
-		t.Fatal("fixture must have a detached HEAD different from main")
-	}
-
-	command := `git worktree add --detach next HEAD && cd ./next`
-	location := worktreeAddLocation{cwd: fixture.detached, root: fixture.detached}
-	verdict := classifyWorktreeAddCommand(t.Context(), command, location)
-	if verdict.decision != worktreeAddRewrite || !strings.Contains(verdict.command, "wx new --commit "+detached+")") {
-		t.Fatalf("rewrite = %+v, want detached HEAD %s", verdict, detached)
-	}
-	verdict = classifyWorktreeAddCommand(t.Context(), "true && "+command, location)
-	if verdict.decision != worktreeAddDeny {
-		t.Fatalf("rewrite after a preceding command = %+v, want deny", verdict)
-	}
-}
-
-// TestPreToolUseDecisionChecksBranchAttachAfterCompoundRewrite は、連結を書き換えて allow を返す前に
-// 書き換え後の command をブランチ attach の判定へ通すことを確認する。
-func TestPreToolUseDecisionChecksBranchAttachAfterCompoundRewrite(t *testing.T) {
-	root, _ := compoundFixture(t)
-	server := filepath.Join(root, "server")
-	decide := func(t *testing.T, command string, managed bool) preToolUseHookOutput {
-		t.Helper()
-		payload, err := json.Marshal(map[string]any{"cwd": server, "tool_input": map[string]any{"command": command, "description": "lease"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		output, ok := preToolUseDecision(context.Background(), payload, root, managed)
-		if !ok {
-			t.Fatalf("command %q produced no decision", command)
-		}
-		return output
-	}
-	for _, path := range []string{`"$WT"`, "x"} {
-		attach := `git worktree add --detach ` + path + ` origin/main && cd ` + path + ` && git checkout -b topic`
-		if output := decide(t, attach, true); output.HookSpecificOutput.PermissionDecision != "deny" {
-			t.Fatalf("managed attach after rewrite=%+v, want deny", output.HookSpecificOutput)
-		}
-		if output := decide(t, attach, false); output.HookSpecificOutput.PermissionDecision != "allow" {
-			t.Fatalf("direct attach after rewrite=%+v, want allow", output.HookSpecificOutput)
-		}
-		inspect := `git worktree ` + `add --detach ` + path + ` origin/main && cd ` + path + ` && git ` + `switch topic && git rev-parse HEAD`
-		if output := decide(t, inspect, true); output.HookSpecificOutput.PermissionDecision != "deny" || output.HookSpecificOutput.UpdatedInput != nil {
-			t.Fatalf("managed inspection after rewrite=%+v, want deny", output.HookSpecificOutput)
-		}
-	}
-	restore := "checkout -- tracked.txt"
-	for _, tc := range []struct{ path, decision string }{{"x", "allow"}, {`"$WT"`, "deny"}} {
-		command := "git worktree add --detach " + tc.path + " origin/main && cd " + tc.path + " && git " + restore
-		if got := decide(t, command, true).HookSpecificOutput.PermissionDecision; got != tc.decision {
-			t.Errorf("path restore after rewrite = %s, want %s for %s", got, tc.decision, tc.path)
-		}
-	}
-	output := decide(t, `git worktree add --detach "$WT" HEAD && cd "$WT" && make test`, true)
-	specific := output.HookSpecificOutput
-	var command string
-	if err := json.Unmarshal(specific.UpdatedInput["command"], &command); err != nil {
-		t.Fatal(err)
-	}
-	if specific.PermissionDecision != "allow" || command != `WT=$(wx new) && echo "WT=$WT" && cd "$WT" && make test` {
-		t.Fatalf("rewrite=%+v command=%q", specific, command)
-	}
-	if specific.AdditionalContext != compoundRewriteContext || string(specific.UpdatedInput["description"]) != `"lease"` {
-		t.Fatalf("rewrite context=%q updatedInput=%v", specific.AdditionalContext, specific.UpdatedInput)
-	}
-	if !strings.Contains(specific.AdditionalContext, "NAME=<path>") {
-		t.Fatalf("compound context=%q does not explain the printed path", specific.AdditionalContext)
+	want := strings.Join([]string{server, "new", "--link", root + "/new tree", "--start-point", "origin/main"}, "|") + "|\n" + leased + "\n"
+	if string(got) != want {
+		t.Fatalf("Bash output = %q, want %q", got, want)
 	}
 }
 

@@ -58,6 +58,8 @@ func (m *Manager) finishRelease(ctx context.Context, session state.Session, reas
 		// clientはReleaseの応答を読まないため、snapshotを作らずに終端したことはログだけが残す。
 		m.log.Warn("session expired without a recovery snapshot: slot is quarantined", "session_id", session.ID, "slot_id", session.SlotID, "reason", reason)
 	}
+	// 子貸出の symlink がこの session の worktree にあり得るため、snapshot を積む前に消す。
+	m.cleanLeaseLinks(ctx)
 	if !changed {
 		m.releaseLease(session.ID)
 	} else {
@@ -105,6 +107,10 @@ func (m *Manager) snapshotSession(ctx context.Context, s state.Session) error {
 		return nil
 	}
 	if slot.State == "DRAINING" || slot.State == "SNAPSHOTTING" {
+		if err := m.cleanLeaseLinksWithin(ctx, slot.Path); err != nil {
+			m.log.Error("snapshot is waiting for lease link removal", "session_id", s.ID, "error", err)
+			return dependencyPendingError{err}
+		}
 		if err := m.store.BeginSnapshot(ctx, s.ID, s.SlotID); err != nil {
 			return err
 		}
