@@ -49,7 +49,7 @@ func quarantinedSlotFinding(slot state.QuarantinedSlot, retention time.Duration)
 	}
 	if quarantinedAt, err := state.ParseTime(slot.UpdatedAt); err == nil {
 		removableAt := state.FormatTime(quarantinedAt.Add(retention))
-		details = append(details, "eligible for automatic removal from "+removableAt+", once no session, restore, or job uses it")
+		details = append(details, "eligible for automatic removal from "+removableAt+", once no session, agent, restore, or job uses it")
 		detailMessages = append(detailMessages, message("diag.detail.quarantine_removable_at", "Time", removableAt))
 	}
 	return diag.Finding{

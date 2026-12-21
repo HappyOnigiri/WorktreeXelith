@@ -303,7 +303,7 @@ var diagCatalog = map[string]Entry{
 	"diag.detail.slot_state":                {EN: "slot state {{.State}}", JA: "slot の状態 {{.State}}"},
 	"diag.detail.slot":                      {EN: "slot {{.SlotID}}", JA: "slot {{.SlotID}}"},
 	"diag.detail.quarantined_at":            {EN: "quarantined at {{.Time}}", JA: "隔離時刻 {{.Time}}"},
-	"diag.detail.quarantine_removable_at":   {EN: "eligible for automatic removal from {{.Time}}, once no session, restore, or job uses it", JA: "{{.Time}} 以降、session・復元・job が使っていなければ自動削除の対象"},
+	"diag.detail.quarantine_removable_at":   {EN: "eligible for automatic removal from {{.Time}}, once no session, agent, restore, or job uses it", JA: "{{.Time}} 以降、session・agent・復元・job が使っていなければ自動削除の対象"},
 	"diag.detail.no_quarantined_slots":      {EN: "0 quarantined slot(s)", JA: "隔離された slot は 0 件"},
 	"diag.detail.archives_checked":          {EN: "{{.Count}} archive(s) checked without reading their contents", JA: "{{.Count}} 件の archive を内容を読まずに検査しました"},
 	"diag.detail.submodules_checked":        {EN: "{{.Count}} submodule(s) checked", JA: "{{.Count}} 件の submodule を検査しました"},
