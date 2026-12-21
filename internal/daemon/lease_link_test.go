@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,6 +165,67 @@ func TestOwnerReleaseRemovesChildLinksBeforeItsSnapshot(t *testing.T) {
 	}
 	if err := confirmLeaseLink(f, child); err == nil {
 		t.Fatal("a returned lease confirmed its link")
+	}
+}
+
+// 返却の記録だけが済んで後始末の前に回収された SNAPSHOT ジョブも、symlink を消すまで保存しない。
+func TestRecoveredSnapshotJobRemovesChildLinksFirst(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	f, repo := leaseWorktreeFixture(t)
+	ctx := context.Background()
+	owner, err := f.Manager.leaseWithPolicy(ctx, repo, nil, "codex", 0, false, leaseAttrs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := waitReady(ctx, f.Manager, 10*time.Second, owner.SessionID, owner.Token); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(owner.Path, "locked")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "owner.txt"), []byte("owner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, "child")
+	leaseWithLink(t, f, repo, link, owner)
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+	session, err := f.Store.SessionByID(ctx, owner.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// finishRelease を通さず、返却のコミット直後に daemon が止まった状態を作る。
+	if _, changed, _, err := f.Store.ReleaseWithOutcome(ctx, session.ID, session.WorkspaceID, session.SlotID); err != nil || !changed {
+		t.Fatalf("release changed=%v err=%v", changed, err)
+	}
+	if session, err = f.Store.SessionByID(ctx, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	var pending dependencyPendingError
+	if err := f.Manager.snapshotSession(ctx, session); !errors.As(err, &pending) {
+		t.Fatalf("snapshot err=%v, want it to wait for the link removal", err)
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.Manager.recoverJobs(false)
+	waitArchived(t, f, session.ID)
+	if pathExists(link) {
+		t.Fatal("the child link outlived the owner snapshot")
+	}
+	snapshots, err := f.Store.Snapshots(ctx, session.ID)
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("snapshots=%+v err=%v", snapshots, err)
+	}
+	files := gitOutput(t, repo, "ls-tree", "-r", "--name-only", snapshots[0].WorktreeOID)
+	if !strings.Contains(files, "locked/owner.txt") || strings.Contains(files, "child") {
+		t.Fatalf("owner snapshot files=%q, want owner.txt without the child link", files)
 	}
 }
 

@@ -107,6 +107,10 @@ func (m *Manager) snapshotSession(ctx context.Context, s state.Session) error {
 		return nil
 	}
 	if slot.State == "DRAINING" || slot.State == "SNAPSHOTTING" {
+		if err := m.cleanLeaseLinksWithin(ctx, slot.Path); err != nil {
+			m.log.Error("snapshot is waiting for lease link removal", "session_id", s.ID, "error", err)
+			return dependencyPendingError{err}
+		}
 		if err := m.store.BeginSnapshot(ctx, s.ID, s.SlotID); err != nil {
 			return err
 		}

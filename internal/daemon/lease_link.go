@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/HappyOnigiri/WorktreeX/internal/domain"
 	"github.com/HappyOnigiri/WorktreeX/internal/state"
 )
 
@@ -41,6 +42,29 @@ func (m *Manager) cleanLeaseLinks(ctx context.Context) {
 			m.log.Error("lease link removal failed", "session_id", link.SessionID, "path", link.Path, "error", err)
 		}
 	}
+}
+
+// cleanLeaseLinksWithin は directory の配下に残る返却済みの symlink を消し、消せなかった理由を返す。
+// 返却の記録と後始末の間に daemon が止まると SNAPSHOT ジョブが先に走り得るため、保存する側からも確かめる。
+func (m *Manager) cleanLeaseLinksWithin(ctx context.Context, directory string) error {
+	// 記録したパスは親の symlink を解決済みなので、比べる側も揃える。
+	if resolved, err := filepath.EvalSymlinks(directory); err == nil {
+		directory = resolved
+	}
+	links, err := m.store.ReturnedLeaseLinks(ctx)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, link := range links {
+		if !domain.IsWithin(directory, link.Path) {
+			continue
+		}
+		if err := m.cleanLeaseLink(ctx, link); err != nil {
+			failures = append(failures, fmt.Errorf("remove lease link %s: %w", link.Path, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 func (m *Manager) cleanLeaseLink(ctx context.Context, link state.LeaseLink) error {
