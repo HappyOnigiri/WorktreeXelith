@@ -486,12 +486,25 @@ func (h Handler) dispatchLease(ctx context.Context, method string, raw json.RawM
 		if err != nil {
 			return nil, true, err
 		}
+		attrs, err = attrs.withLink(p.LeaseLinkPath)
+		if err != nil {
+			return nil, true, err
+		}
 		attrs.ForceCold = p.ForceCold
 		attrs.Commits = p.Commits
 		attrs.PullRequests = p.PullRequests
 		attrs.SSHEnvironment = p.SSHEnvironment
 		result, err := h.Manager.leaseWithPolicy(ctx, p.CWD, p.Branches, p.Agent, p.ClientPID, p.ForceWorktree, attrs)
 		return result, true, err
+	case "ConfirmLeaseLink":
+		var p struct {
+			SessionID string `json:"session_id"`
+			Token     string `json:"token"`
+		}
+		if err := decode(raw, &p); err != nil {
+			return nil, true, err
+		}
+		return map[string]bool{"confirmed": true}, true, h.Manager.store.ConfirmLeaseLink(ctx, p.SessionID, p.Token)
 	case "ForkLease":
 		var p rpc.ForkLeaseParams
 		if err := decode(raw, &p); err != nil {

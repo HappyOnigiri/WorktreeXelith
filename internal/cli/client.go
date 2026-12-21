@@ -32,6 +32,8 @@ type Client struct {
 	Config        config.Config
 	forceWorktree bool
 	pullRequests  []string
+	// startPoint と leaseLink は wx new --start-point / --link の値で、nil なら指定がない。
+	startPoint, leaseLink *string
 	// daemonGate は同一起動内の接続確認を一度にまとめる。
 	// Client は値で複製されるため、複製をまたいで共有できるようポインタで持つ。nil の Client は毎回確認する。
 	daemonGate *daemonGate

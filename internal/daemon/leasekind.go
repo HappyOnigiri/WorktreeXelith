@@ -20,6 +20,8 @@ type leaseAttrs struct {
 	// OwnerPID は wx -n の起動元プロセスで、その終了がこの貸出の返却契機になる。
 	// session を持たない直接起動から呼ばれた wx new だけが指定する。
 	OwnerPID int
+	// LinkPath は wx new --link が貸出先への symlink を置くパスで、返却時に daemon が消す。
+	LinkPath string
 	// ForceCold はこの貸出だけ READY の再利用を止め、既存の待機枠を変更せず新しい slot を準備する。
 	ForceCold bool
 	// Prepare はこの貸出で準備する slot にだけ効く設定の上書きで、`wx bench` の設定比較が使う。
@@ -83,6 +85,7 @@ func (m *Manager) applyLeaseAttrs(session *state.Session, attrs leaseAttrs) {
 	session.LeaseKind = attrs.Kind
 	session.LeaseOwnerSessionID = attrs.OwnerSessionID
 	session.LeaseOwnerPID = attrs.OwnerPID
+	session.LeaseLinkPath = attrs.LinkPath
 	if ttl := m.Config().System.Lease.TTL.Duration; ttl > 0 {
 		session.LeaseExpiresAt = state.FormatTime(time.Now().Add(ttl))
 	}
@@ -126,6 +129,8 @@ func (m *Manager) releaseLeaseDiscarding(ctx context.Context, candidate state.Or
 	if quarantineExpired {
 		m.log.Warn("session expired without a recovery snapshot: slot is quarantined", "session_id", candidate.ID, "slot_id", candidate.SlotID, "reason", reason)
 	}
+	// 親の snapshot へ symlink を入れないよう、ジョブを積む前に消す。
+	m.cleanLeaseLinks(ctx)
 	if changed {
 		m.schedule(job)
 		return job, discard, nil
@@ -160,6 +165,7 @@ func (m *Manager) reconcileExpiredLeases(ctx context.Context) {
 	}
 	m.releaseOrphanedChildLeases(ctx)
 	m.releaseExitedDirectLeases(ctx)
+	m.cleanLeaseLinks(ctx)
 }
 
 // releaseExitedDirectLeases は wx -n の起動元プロセスが終了した path 貸出を返却する。

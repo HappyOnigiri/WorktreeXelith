@@ -15,6 +15,12 @@ DBへは何も登録せず、reconcileやGCの対象にもしない。自動経�
 削除はpinしたroot descriptorの配下に閉じ、rootからleafの親までのsymlinkは辿らない。
 leafがsymlinkの場合はリンク自体を削除し、リンク先へは踏み込まない。
 
+root配下に閉じない唯一の例外が、`wx new --link`が利用者の指定したパスに作るsymlinkである。
+削除の根拠は、sessionに記録したパスにあることと、リンクの文字列がそのsessionの貸出先と一致することの2つとする。
+slotの削除後でも判定できるよう、リンク先の実体の存在は求めない。
+パスが別のものに置き換わっていれば触らず、記録だけを消す。
+空のディレクトリに置き換わっていても消さないよう、ディレクトリも削除する`os.Remove`ではなくunlinkを使う。
+
 実体化したsubmoduleのper-worktree gitdirは共有Gitディレクトリ側にあるが、wxは`.git`配下を個別に削除する経路を持たない。
 Gitのworktree削除が失敗しても、worktree管理ディレクトリの一括削除が同じ回収を担保するため、失敗経路にも個別削除を足さない。
 破壊的操作をpinしたroot descriptor配下に閉じる不変条件を、submoduleのために広げないためである。

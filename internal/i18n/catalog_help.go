@@ -207,7 +207,7 @@ wx run を subdirectory から呼んでも command は workspace の top で実�
   --resume <wx-session-id>       以前の wx session の worktree を復元`,
 	},
 	"help.command.new": {
-		EN: `Usage: wx new [--pr <number|repo=number|URL>] [--branch <branch|repo=branch>] [--commit <oid|repo=oid>] [--json]
+		EN: `Usage: wx new [--pr <number|repo=number|URL>] [--branch <branch|repo=branch>] [--commit <oid|repo=oid>] [--start-point <rev>] [--link <path>] [--json]
 
 Lease a managed wx workspace and print its path on one line. Nothing is
 started in it, so this is how an agent prepares a worktree to hand to a
@@ -232,8 +232,14 @@ Options:
   --branch <branch|repo=branch>  choose a detached base (repeatable)
   --commit <oid|repo=oid>        use a local commit as the detached base
                                  (repeatable; run git fetch first)
+  --start-point <rev>            use any revision that resolves to a commit in
+                                 the current directory (HEAD~1, origin/main, a
+                                 tag); not with --pr, --branch or --commit
+  --link <path>                  also create <path> as a symlink to the
+                                 workspace, removed when the lease is returned;
+                                 <path> must be missing or an empty directory
   --json                         print the session id and path as JSON`,
-		JA: `使い方: wx new [--pr <number|repo=number|URL>] [--branch <branch|repo=branch>] [--commit <oid|repo=oid>] [--json]
+		JA: `使い方: wx new [--pr <number|repo=number|URL>] [--branch <branch|repo=branch>] [--commit <oid|repo=oid>] [--start-point <rev>] [--link <path>] [--json]
 
 管理された wx workspace を貸し出し、path を1行で表示します。何も
 起動しないため、agent が SubAgent に渡す worktree を準備する方法です。
@@ -251,6 +257,12 @@ wx release と wx shell --resume に渡す session id は wx slots または
   --branch <branch|repo=branch>  detached base を選択（複数指定可）
   --commit <oid|repo=oid>        ローカルにある commit を detached base にする
                                  （複数指定可。未取得なら先に git fetch）
+  --start-point <rev>            現在のディレクトリで commit に解決できる
+                                 revision（HEAD~1、origin/main、tag など）を
+                                 起点にする。--pr・--branch・--commit と併用不可
+  --link <path>                  <path> に workspace への symlink も作り、
+                                 lease の返却時に消す。<path> は未作成か
+                                 空のディレクトリに限る
   --json                         session id と path を JSON で表示`,
 	},
 	"help.command.release": {
