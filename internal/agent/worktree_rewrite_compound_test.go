@@ -58,6 +58,7 @@ func TestClassifyWorktreeAddCommandRewritesCompound(t *testing.T) {
 		{"repository option", root, `git -C server fetch | tail -2; git -C server worktree add ../x main && ls`, `git -C server fetch | tail -2; ` + inServer + `wx new --link ../x --start-point main) && ls`},
 		{"repository option with a variable", root, `LC_ALL=C git -C server worktree add "$WT" 2>&1`, inServer + `LC_ALL=C wx new --link "$WT" --start-point HEAD) 2>&1`},
 		{"repository option with a value that depends on the directory", root, `git -C server worktree add "$PWD/x" "$(git rev-parse HEAD)"`, `(set -- "$PWD/x" "$(git rev-parse HEAD)"; cd '` + server + `' && wx new --link "$1" --start-point "$2")`},
+		{"repository option with a glob", root, `git -C server worktree add ../wt-* main`, `(set -- ../wt-* main; cd '` + server + `' && wx new --link "$1" --start-point "$2")`},
 		{"literal repository option after an unknown cd", root, "cd \"$X\"; git -C " + server + " worktree add /tmp/x", "cd \"$X\"; " + inServer + "wx new --link /tmp/x --start-point HEAD)"},
 		{"command cd", root, `command -p -- cd server && git worktree add x`, `command -p -- cd server && wx new --link x --start-point HEAD`},
 		{"mentioned in echo", server, `git worktree add x && echo git worktree add done`, `wx new --link x --start-point HEAD && echo git worktree add done`},

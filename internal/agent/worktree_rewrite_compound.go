@@ -500,7 +500,7 @@ func (w *worktreeAddWalker) rewrite(candidate worktreeAddCandidate, tokens []pol
 	}
 	setup := ""
 	if relocated && !(arguments.path.relocatable && (arguments.startPoint.source == "" || arguments.startPoint.relocatable)) {
-		// `$PWD` やコマンド置換は cd の前に展開しないと、元のコマンドと違う値になる。
+		// `$PWD` やコマンド置換、ワイルドカードは cd の前に展開しないと、元のコマンドと違う値になる。
 		setup = "set -- " + path + " " + startPoint + "; "
 		path, startPoint = `"$1"`, `"$2"`
 	}
@@ -523,7 +523,7 @@ func (w *worktreeAddWalker) rewrite(candidate worktreeAddCandidate, tokens []pol
 func (w *worktreeAddWalker) shellWord(token policyToken) shellWord {
 	word := policyShellWord(token.word)
 	word.source = w.command[token.start:token.end]
-	word.relocatable = len(token.word.substitutions) == 0 && !(word.expanded && strings.Contains(word.value, "PWD")) && !strings.HasPrefix(word.value, "~+") && !strings.HasPrefix(word.value, "~-")
+	word.relocatable = len(token.word.substitutions) == 0 && !word.globbed && !(word.expanded && strings.Contains(word.value, "PWD")) && !strings.HasPrefix(word.value, "~+") && !strings.HasPrefix(word.value, "~-")
 	return word
 }
 
