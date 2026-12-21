@@ -102,13 +102,15 @@ cold start を計測します。これらは通常の GC で回収され、そ�
 	"help.command.gc": {
 		EN: `Usage: wx gc [--dry-run]
 
-Run retention cleanup without deleting unarchived workspace data.
+Run retention cleanup without deleting unarchived workspace data, except in
+quarantined worktrees: once retention.quarantined has passed they are deleted
+together with any unsaved changes.
 
 Options:
   --dry-run  report candidates without removing them`,
 		JA: `使い方: wx gc [--dry-run]
 
-未アーカイブの workspace データを削除せず保持期間の整理を実行します。
+未アーカイブの workspace データを削除せず保持期間の整理を実行します。ただし隔離された worktree は、retention.quarantined を過ぎると未保存の変更ごと削除します。
 
 オプション:
   --dry-run  削除せず候補を報告`,

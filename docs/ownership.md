@@ -46,8 +46,8 @@ snapshotは親repositoryのHEAD・index・worktreeだけを保存するため、
 判定できなかった場合も保護する側へ倒し、snapshot自体は成功させる（親の保存は済んでおり、ここで隔離するとresumeの手段まで失う）。
 削除の出口は`wx clear --discard`のように利用者が明示するコマンドだけとする。
 
-準備・復元失敗などの隔離slotは config v2 の `system.retention.quarantined` の経過後にGCが回収し、`wx clear`はこの経過を待たずに回収する。
-recovery refの欠損で隔離したsnapshot・sessionはGCが触らず、`wx discard-recovery`だけが破棄する（[daemonの補充と回収](daemon-maintenance.md)）。
+隔離slotは理由によらず config v2 の `system.retention.quarantined` の経過後にGCがworktree内の未保存の作業ごと回収し、`wx clear`はこの経過を待たずに回収する。
+recovery refの欠損で隔離したsnapshot・sessionの記録はGCが触らず、`wx discard-recovery`だけが破棄する（[daemonの補充と回収](daemon-maintenance.md)）。
 
 ## 既存worktreeを書き換える前の証明
 

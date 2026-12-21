@@ -54,7 +54,7 @@ var catalogTexts = map[string]catalogText{
 	"pool.preparation_concurrency":        {"Preparation concurrency", "Maximum concurrent user-facing prepare, restore, and snapshot jobs.", "Higher values increase CPU and disk load.", nil},
 	"retention.hot_standby":               {"Standby retention", "How long an unused READY slot remains hot.", "Zero disables automatic replenishment.", nil},
 	"retention.ended_worktree":            {"Ended worktree retention", "How long an ended session worktree remains available for resume.", "Shorter values make collection before resume more likely.", nil},
-	"retention.quarantined":               {"Quarantined slot retention", "How long quarantined slots remain for diagnosis.", "Shorter values remove diagnostic artifacts sooner.", nil},
+	"retention.quarantined":               {"Quarantined slot retention", "How long quarantined slots remain for diagnosis before they are deleted, including unsaved changes in their worktrees.", "Shorter values leave less time to diagnose a failure or copy unsaved changes out.", nil},
 	"retention.recovery_snapshot":         {"Recovery snapshot retention", "How long session recovery snapshots are retained.", "Shorter values reduce the window for restoring old work.", nil},
 	"retention.expired_session_tombstone": {"Expired session retention", "How long identifiers for expired sessions are retained.", "Changes the diagnostic window for stale references and duplicates.", nil},
 	"retention.failed_job":                {"Failed job retention", "How long failed daemon job records are retained.", "Changes how long failure history remains available.", nil},

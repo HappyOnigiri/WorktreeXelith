@@ -464,9 +464,14 @@ func (m *Manager) advancePending(ctx context.Context, run state.CleanRun, target
 			return
 		}
 	case slot.State == "QUARANTINED":
-		// owner が残る隔離 slot は session の終端処理が済んでおらず、待っても予約が通らないので境界待ちに落とさず閉じる。
-		if slot.OwnerSessionID != "" {
-			m.moveCleanTarget(ctx, run.ID, target, cleanTargetQuarantined, "quarantined slot is still owned by session "+slot.OwnerSessionID)
+		pid, pidErr := m.slotAgentProcess(ctx, slot.ID)
+		if pidErr != nil {
+			m.failCleanTarget(ctx, run.ID, target, "agent process records are unreadable: "+pidErr.Error())
+			return
+		}
+		// agent の終了は待っても保証されないので、境界待ちに落とさず閉じる。
+		if pid != 0 {
+			m.moveCleanTarget(ctx, run.ID, target, cleanTargetQuarantined, fmt.Sprintf("agent process %d is still using the quarantined slot", pid))
 			return
 		}
 		// GC と同じ予約経路へ流し、retention の残りだけを飛ばす。

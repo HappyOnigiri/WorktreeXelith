@@ -810,3 +810,45 @@ func TestCleanReissuesTerminationAfterTimedOutRun(t *testing.T) {
 		t.Fatalf("the second run reused termination request %s instead of issuing a new one", requests[0])
 	}
 }
+
+// doctor は隔離 slot の解放手段に wx clear を案内するので、owner session が残っていても clear で消せる。
+// agent が動いている間だけは残し、待たせずに理由を返す。
+func TestCleanDeletesQuarantinedSlotWithEndedOwner(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		pid  int
+		want string
+	}{
+		{name: "ended", want: cleanTargetRemoving},
+		{name: "agent running", pid: os.Getpid(), want: cleanTargetQuarantined},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, store, workspaceID := cleanFixture(t)
+			ctx := context.Background()
+			slot := testSlot(t, manager, workspaceID, "held", 1, "LEASED")
+			session := state.Session{ID: "held", WorkspaceID: workspaceID, SlotID: "held", State: "ACTIVE", AgentKind: "codex", TokenHash: state.HashToken("token")}
+			if _, err := store.CreateSlotSession(ctx, slot, nil, session, ""); err != nil {
+				t.Fatal(err)
+			}
+			if tt.pid != 0 {
+				if err := store.RegisterAgentProcess(ctx, "held", "token", tt.pid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, changed, err := store.Release(ctx, "held", workspaceID, "held"); err != nil || !changed {
+				t.Fatalf("release changed=%v err=%v", changed, err)
+			}
+			if err := store.SetSlotState(ctx, "held", []string{"DRAINING"}, "QUARANTINED", "SNAPSHOT_FAILED"); err != nil {
+				t.Fatal(err)
+			}
+			runID := beginCleanWithoutDriver(t, manager, store, false, false)
+			if _, err := manager.advanceClean(ctx, runID, map[string]time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			targets, err := store.CleanTargets(ctx, runID)
+			if err != nil || targetByID(targets, "held").State != tt.want {
+				t.Fatalf("targets=%+v err=%v, want %s", targets, err, tt.want)
+			}
+		})
+	}
+}

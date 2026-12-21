@@ -73,8 +73,8 @@ var configCatalog = map[string]Entry{
 	"config.retention.ended_worktree.impact":      {EN: "A shorter period frees disk sooner, and a resume after that point has to restore from the saved snapshot instead.", JA: "短くするとディスクは早く空き、その後の再開は保存済みのスナップショットからの復元になります。"},
 
 	"config.retention.quarantined.name":        {EN: "How long quarantined worktrees are kept", JA: "隔離した worktree を残す期間"},
-	"config.retention.quarantined.description": {EN: "A worktree whose preparation or cleanup failed is quarantined instead of deleted, so that the failure can still be examined. This is how long it stays.", JA: "準備や後片付けに失敗した worktree は、原因を調べられるよう削除せず隔離します。その隔離を保つ期間です。"},
-	"config.retention.quarantined.impact":      {EN: "A shorter period frees disk sooner and leaves less to diagnose a failure with.", JA: "短くするとディスクは早く空きますが、失敗の調査に使える材料は減ります。"},
+	"config.retention.quarantined.description": {EN: "A worktree whose preparation or cleanup failed is quarantined instead of deleted, so that the failure can still be examined. This is how long it stays before wx deletes it, including any unsaved changes left in it.", JA: "準備や後片付けに失敗した worktree は、原因を調べられるよう削除せず隔離します。その隔離を保つ期間で、過ぎると worktree に残る未保存の変更ごと削除します。"},
+	"config.retention.quarantined.impact":      {EN: "A shorter period frees disk sooner and leaves less time to diagnose a failure or to copy unsaved changes out.", JA: "短くするとディスクは早く空きますが、失敗の調査や未保存の変更の退避に使える時間は減ります。"},
 
 	"config.retention.recovery_snapshot.name":        {EN: "How long saved work can be restored", JA: "保存した作業を復元できる期間"},
 	"config.retention.recovery_snapshot.description": {EN: "How long the snapshots wx takes when a worktree is returned are kept. They are what a resume restores from.", JA: "worktree の返却時に wx が取るスナップショットを保持する期間です。再開はこのスナップショットから復元します。"},
