@@ -83,7 +83,7 @@ func TestLexPolicySpanStopsAfterBalancedSubshell(t *testing.T) {
 func TestPolicySegmentRejectsWrappedShellWithoutCommand(t *testing.T) {
 	base := t.TempDir()
 	parts := []commandWord{{value: "su" + "do"}, {value: "ba" + "sh"}}
-	if _, isGit, ok := policySegment(parts, &base); ok || isGit {
+	if _, isGit, ok := (policyDirectories{}).segment(parts, &base); ok || isGit {
 		t.Fatal("a wrapped shell without a command was resolved")
 	}
 }
@@ -218,7 +218,7 @@ func TestPolicyGitInvocationsTrackDirectories(t *testing.T) {
 			if !ok {
 				t.Fatalf("lex(%q) failed", test.command)
 			}
-			invocations, resolved := policyGitInvocations(tokens, root)
+			invocations, resolved := policyDirectories{}.gitInvocations(tokens, root)
 			if !resolved {
 				t.Fatalf("invocations for %q were not resolved", test.command)
 			}
@@ -233,11 +233,11 @@ func TestPolicyGitInvocationsTrackDirectories(t *testing.T) {
 	}
 	for _, command := range []string{"git -C", "git -c", "echo >", "echo > ;", "cd -P child"} {
 		tokens, _ := lexPolicyCommand(command)
-		if _, resolved := policyGitInvocations(tokens, root); resolved {
+		if _, resolved := (policyDirectories{}).gitInvocations(tokens, root); resolved {
 			t.Fatalf("invocations for %q were resolved", command)
 		}
 	}
-	if _, resolved := policyGitInvocations(nil, filepath.Join(root, "missing")); resolved {
+	if _, resolved := (policyDirectories{}).gitInvocations(nil, filepath.Join(root, "missing")); resolved {
 		t.Fatal("a missing cwd was resolved")
 	}
 }

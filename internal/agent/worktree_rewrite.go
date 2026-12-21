@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/HappyOnigiri/WorktreeX/internal/gitx"
 )
 
 // preToolUsePayload は pre-tool-use payload のうち判定に使う部分だけを持つ。
@@ -34,55 +32,46 @@ type preToolUseHookOutput struct {
 	HookSpecificOutput         preToolUseHookSpecificOutput `json:"hookSpecificOutput"`
 	SystemMessage              string                       `json:"systemMessage,omitempty"`
 	denyAttachOnReadinessError bool
-	leaseDirectoryOffset       int
+	// leased は書き換え後の command が貸出先として参照するパスで、ブランチ attach の判定に渡す。
+	leased policyDirectories
 }
 
 const (
-	rewriteSystemMessage = "wx rewrote git worktree add as wx new."
+	rewriteSystemMessage = "wx rewrote git worktree add as wx new --link."
 	denySystemMessage    = "wx blocked git worktree add; use wx new."
 	rewriteReason        = "wx leases prepared worktrees, so git worktree add is replaced with wx new."
 )
 
-// compoundRewriteContext は連結を書き換えた後、貸出先をどこで確認できるかを伝える。
-const compoundRewriteContext = `wx replaced git worktree add inside the command with wx new, which leases a workspace that wx prepares, tracks and returns.
-- The command passes the leased path to the remaining commands and prints it as NAME=<path>.
-- Use the printed path in later tool calls.
-- The leased workspace is detached. Run "git branch <name> HEAD" inside it when the work needs a branch.
-- No need to run wx release: the lease is returned when this session ends.
-- wx new can take a while when no prepared slot is standing by.`
-
 // rewriteContext は書き換えを受けた agent が次に何をすべきかを伝える。
-const rewriteContext = `wx replaced the command with wx new, which leases a workspace that wx prepares, tracks and returns.
-- Use the path printed by wx new. wx chooses the path, so the path in the original command was never created.
-- The leased workspace is detached. Run "git branch <name> HEAD" inside it when the work needs a branch.
-- No need to run wx release: the lease is returned when this session ends.
+const rewriteContext = `wx replaced git worktree add with wx new --link, which leases a workspace that wx prepares, tracks and returns.
+- The path in the original command works as is: it is a symlink to the leased workspace, whose real path wx new prints.
+- The workspace is detached, and a branch named with -b or -B was not created. Commit on the detached HEAD and publish with "git push origin HEAD:refs/heads/<name>".
+- No need to run git worktree remove or wx release: when this session ends, wx saves the work, returns the lease and removes the symlink.
 - wx new can take a while when no prepared slot is standing by.`
 
 // deny の理由は、拒否された形を agent が理由の文だけで特定できるよう、形ごとに分ける。
 const (
-	denyReasonCompound           = "The command combines git worktree add with other commands, so wx cannot hand the leased path on to them."
-	denyReasonOtherRepository    = "--git-dir, --work-tree, --namespace or a leading NAME=value assignment points git at a repository wx cannot verify."
-	denyReasonDirectory          = "git -C does not name a repository inside this workspace, and wx leases only repositories of this workspace here."
-	denyReasonExpandedDirectory  = "The git -C value uses a variable or command substitution, so wx cannot tell which repository it names."
-	denyReasonBranchCreation     = "-b, -B and --orphan create a branch, while wx new leases a detached workspace."
-	denyReasonStartPoint         = "The start point is neither a branch name nor a commit object name, which are the only start points wx new accepts."
-	denyReasonExpandedStartPoint = "The start point uses a variable or command substitution, so wx cannot tell which commit to lease."
-	denyReasonUnsupported        = "wx cannot rewrite this form of git worktree add without guessing what it means."
+	denyReasonWrapped           = "git worktree add runs inside another shell, a wrapper command, a command substitution, an array or a heredoc, where wx cannot replace it."
+	denyReasonOtherRepository   = "--git-dir, --work-tree, --namespace or a GIT_* style variable points git at a repository wx cannot verify."
+	denyReasonDirectory         = "git -C does not name a repository inside this workspace, and wx leases only repositories of this workspace here."
+	denyReasonExpandedDirectory = "The git -C value uses a variable or command substitution, so wx cannot tell which repository it names."
+	denyReasonWorkingDirectory  = "wx cannot confirm that git worktree add runs in a repository of this workspace: the current directory, or an earlier cd, pushd, eval, source or function in the same call, leads elsewhere or cannot be resolved."
+	denyReasonOrphan            = "--orphan starts a branch without a commit, while wx new leases a detached workspace at a commit."
+	denyReasonUnsupported       = "wx cannot rewrite this form of git worktree add without guessing what it means."
 )
 
-// newCommandGuidance は wx new を単独で実行する案内で、起点の指定方法を含める。複数の理由が共有する。
-const newCommandGuidance = "run `wx new` as its own tool call (add `--branch <branch>` or `--commit <oid>` for the start point), then use the path it prints in the tool calls that follow."
+// newCommandGuidance は wx new を直接実行する案内で、複数の理由が共有する。
+const newCommandGuidance = "run `wx new --link <path> --start-point <rev>` in the repository; <path> becomes a symlink to the detached workspace that wx leases."
 
 // denyGuidance は deny の理由ごとに、agent が次に実行できる形を案内する。
 var denyGuidance = map[string]string{
-	denyReasonCompound:           "Instead, " + newCommandGuidance + " wx chooses the path, so commands that used the original path must use the printed one.",
-	denyReasonOtherRepository:    "Drop the option or assignment, cd into the repository, and " + newCommandGuidance,
-	denyReasonDirectory:          "For a repository of this workspace, cd into its directory here and " + newCommandGuidance,
-	denyReasonExpandedDirectory:  "Write the git -C directory literally, or cd into it and " + newCommandGuidance,
-	denyReasonBranchCreation:     "Instead, " + newCommandGuidance + " Run `git branch <name> HEAD` in that path when the work needs a branch; the workspace itself stays detached.",
-	denyReasonStartPoint:         "Resolve the start point to a commit with `git rev-parse`, then run `wx new --commit <oid>` as its own tool call and use the path it prints.",
-	denyReasonExpandedStartPoint: "Expand the value first (for example with echo), then run `wx new --branch <branch>` or `wx new --commit <oid>` with the literal value as its own tool call.",
-	denyReasonUnsupported:        "Instead, " + newCommandGuidance,
+	denyReasonWrapped:           "Run git worktree add directly as its own command, or " + newCommandGuidance,
+	denyReasonOtherRepository:   "Drop the option or variable, cd into the repository, and " + newCommandGuidance,
+	denyReasonDirectory:         "For a repository of this workspace, cd into its directory here and " + newCommandGuidance,
+	denyReasonExpandedDirectory: "Write the git -C directory literally, or cd into it in a separate tool call and " + newCommandGuidance,
+	denyReasonWorkingDirectory:  "Write the directory literally with git -C or cd, or cd into the repository in a separate tool call and " + newCommandGuidance,
+	denyReasonOrphan:            "Instead, " + newCommandGuidance,
+	denyReasonUnsupported:       "Instead, " + newCommandGuidance,
 }
 
 type worktreeAddDecision int
@@ -93,18 +82,12 @@ const (
 	worktreeAddDeny
 )
 
-// worktreeAddVerdict の path と directory は書き換えのときだけ入る。
-// path は捨てるパス引数の語、directory は git -C から解決した wx new の実行先で、連結の書き換えが使う。
+// worktreeAddVerdict の command と leased は書き換えのときだけ入る。
 type worktreeAddVerdict struct {
-	decision   worktreeAddDecision
-	command    string
-	reason     string
-	path       shellWord
-	startPoint string
-	directory  string
-	// compound は連結の一部だけを書き換えたことを表し、agent への案内を変える。
-	compound             bool
-	leaseDirectoryOffset int
+	decision worktreeAddDecision
+	command  string
+	reason   string
+	leased   policyDirectories
 }
 
 func ignoreWorktreeAdd() worktreeAddVerdict {
@@ -115,12 +98,12 @@ func denyWorktreeAdd(reason string) worktreeAddVerdict {
 	return worktreeAddVerdict{decision: worktreeAddDeny, reason: reason}
 }
 
-// worktreeAddHookOutput は pre-tool-use payload を読み、単独の git worktree add を wx new へ写す。
+// worktreeAddHookOutput は pre-tool-use payload を読み、git worktree add を wx new へ写す。
 // 候補を同定できない入力は fail-open で通し、候補を 1 つでも見つけた後は fail-closed で deny に倒す。
 // hook は迂回できる UX であって強制境界ではないため、誤った deny の代償のほうが素通しより大きい。
 // 第 2 戻り値が false のときは何も出力せず、従来どおり readiness 待ちだけで抜ける。
 // commentlint:allow-long -- fail-open と fail-closed を切り替える根拠を残す
-func worktreeAddHookOutput(ctx context.Context, payload []byte, workspaceRoot string) (preToolUseHookOutput, bool) {
+func worktreeAddHookOutput(payload []byte, workspaceRoot string) (preToolUseHookOutput, bool) {
 	// 全ツール呼び出しで走るため、関係しない payload は JSON を解く前に落とす。
 	if !strings.Contains(string(payload), "worktree") {
 		return preToolUseHookOutput{}, false
@@ -140,23 +123,19 @@ func worktreeAddHookOutput(ctx context.Context, payload []byte, workspaceRoot st
 	if !commandRunsInWorkspace(decoded.CWD, workspaceRoot) {
 		return preToolUseHookOutput{}, false
 	}
-	verdict := classifyWorktreeAddCommand(ctx, command, worktreeAddLocation{cwd: decoded.CWD, root: workspaceRoot})
+	verdict := classifyWorktreeAddCommand(command, worktreeAddLocation{cwd: decoded.CWD, root: workspaceRoot})
 	switch verdict.decision {
 	case worktreeAddRewrite:
-		guidance := rewriteContext
-		if verdict.compound {
-			guidance = compoundRewriteContext
-		}
 		return preToolUseHookOutput{
 			HookSpecificOutput: preToolUseHookSpecificOutput{
 				HookEventName:            "PreToolUse",
 				PermissionDecision:       "allow",
 				PermissionDecisionReason: rewriteReason,
-				AdditionalContext:        guidance,
+				AdditionalContext:        rewriteContext,
 				UpdatedInput:             updatedCommandInput(decoded.ToolInput, verdict.command),
 			},
-			SystemMessage:        rewriteSystemMessage,
-			leaseDirectoryOffset: verdict.leaseDirectoryOffset,
+			SystemMessage: rewriteSystemMessage,
+			leased:        verdict.leased,
 		}, true
 	case worktreeAddDeny:
 		return denyPreToolUse(verdict.reason+" "+denyGuidance[verdict.reason], denySystemMessage), true
@@ -206,11 +185,11 @@ func preToolUseDecision(ctx context.Context, payload []byte, workspaceRoot strin
 	if len(payload) == 0 {
 		return preToolUseHookOutput{}, false
 	}
-	if output, ok := worktreeAddHookOutput(ctx, payload, workspaceRoot); ok || !managed {
+	if output, ok := worktreeAddHookOutput(payload, workspaceRoot); ok || !managed {
 		if ok && managed && output.HookSpecificOutput.UpdatedInput != nil {
 			rewritten := rewrittenPayload(payload, output.HookSpecificOutput.UpdatedInput)
 			// 貸出先がまだ存在しないため、書き換え後の連結では attach の拒否だけを判定する。
-			if denied, deny := branchAttachHookOutput(ctx, rewritten, "", output.leaseDirectoryOffset); deny {
+			if denied, deny := branchAttachHookOutput(ctx, rewritten, "", output.leased); deny {
 				return denied, true
 			}
 		}
@@ -219,7 +198,7 @@ func preToolUseDecision(ctx context.Context, payload []byte, workspaceRoot strin
 	if output, ok := subagentIsolationHookOutput(payload); ok {
 		return output, true
 	}
-	return branchAttachHookOutput(ctx, payload, workspaceRoot, 0)
+	return branchAttachHookOutput(ctx, payload, workspaceRoot, policyDirectories{})
 }
 
 // rewrittenPayload は payload の tool_input を書き換え後の入力へ差し替える。組み立てに失敗すれば元の payload を返す。
@@ -257,160 +236,79 @@ func commandRunsInWorkspace(cwd, workspaceRoot string) bool {
 }
 
 // classifyWorktreeAddCommand は Bash の command 文字列を静的に読み、3 通りの判定を返す。
-// 判定はコマンド文字列だけで行い、git -C があるときだけ location を使ってファイルシステムを見る。
-func classifyWorktreeAddCommand(ctx context.Context, command string, location worktreeAddLocation) worktreeAddVerdict {
+// 候補を同定できなければ通し、1 つでも見つけたら command 全体を読んで書き換えるか拒否する。
+func classifyWorktreeAddCommand(command string, location worktreeAddLocation) worktreeAddVerdict {
 	segments, wellFormed := lexShellCommand(command)
-	candidates := 0
-	var chosen worktreeAddCandidate
+	found := false
 	for _, segment := range segments {
-		candidate, ok := gitWorktreeAddArguments(segment)
-		if !ok {
-			continue
+		if _, ok := gitWorktreeAddArguments(segment[reservedPrefix(segment):]); ok {
+			found = true
+			break
 		}
-		candidates++
-		chosen = candidate
-	}
-	if candidates == 0 {
-		// 候補が見つからないときだけ、深さ 1 の `sh -c "..."` を拾う。eval や変数経由は塞がない。
-		if nestedWorktreeAdd(segments) {
-			return denyWorktreeAdd(denyReasonCompound)
-		}
-		return ignoreWorktreeAdd()
 	}
 	switch {
+	case !found && nestedWorktreeAdd(segments):
+		// 候補が見つからないときだけ、深さ 1 の `sh -c "..."` を拾う。eval や変数経由は塞がない。
+		return denyWorktreeAdd(denyReasonWrapped)
+	case !found:
+		return ignoreWorktreeAdd()
 	case !wellFormed:
 		return denyWorktreeAdd(denyReasonUnsupported)
-	case candidates > 1 || len(segments) > 1:
-		if command, offset, ok := rewriteCompoundWorktreeAdd(ctx, command, location); ok {
-			return worktreeAddVerdict{decision: worktreeAddRewrite, command: command, compound: true, leaseDirectoryOffset: offset}
-		}
-		return denyWorktreeAdd(denyReasonCompound)
 	}
-	verdict := rewriteWorktreeAddCandidate(chosen, location)
-	if verdict.decision == worktreeAddRewrite && verdict.directory != "" {
-		// サブシェルにするのは、cd を次のツール呼び出しの cwd へ持ち越させないためである。
-		verdict.command = "(cd " + shellSingleQuote(verdict.directory) + " && " + verdict.command + ")"
-	}
-	return verdict
-}
-
-// rewriteWorktreeAddCandidate は git worktree add 1 つを、location を cwd とする wx new の呼び出しへ写す。
-// git -C があれば directory に実行先を入れ、command は cd を含まない wx new だけにする。
-func rewriteWorktreeAddCandidate(candidate worktreeAddCandidate, location worktreeAddLocation) worktreeAddVerdict {
-	if candidate.issue != "" {
-		return denyWorktreeAdd(candidate.issue)
-	}
-	verdict := rewriteWorktreeAddArguments(candidate.arguments)
-	if verdict.decision != worktreeAddRewrite {
-		return verdict
-	}
-	directory, issue := location.repositoryDirectory(candidate.directories)
-	if issue != "" {
-		return denyWorktreeAdd(issue)
-	}
-	verdict.directory = directory
-	return verdict
+	return rewriteWorktreeAdds(command, location)
 }
 
 // worktreeAddDroppableFlags は wx new へ写すときに落としてよい git worktree add のフラグである。
 // 未知の `-*` は deny に倒し、将来の git が足したフラグを黙って落とさない。
 var worktreeAddDroppableFlags = map[string]bool{
 	"-f": true, "--force": true, "--detach": true, "--checkout": true, "--no-checkout": true,
-	"-q": true, "--quiet": true, "--no-track": true, "--guess-remote": true, "--no-guess-remote": true,
+	"-q": true, "--quiet": true, "--track": true, "--no-track": true, "--guess-remote": true, "--no-guess-remote": true,
 	"--relative-paths": true, "--no-relative-paths": true,
 }
 
-var worktreeAddBranchFlags = map[string]bool{"-b": true, "-B": true, "--orphan": true}
+// worktreeAddArguments は git worktree add のパスと起点の語である。起点の省略時は startPoint.source が空になる。
+type worktreeAddArguments struct {
+	path, startPoint shellWord
+	help             bool
+}
 
-// rewriteWorktreeAddArguments は `add` 以降の引数を読み、wx new のコマンド行を組み立てる。
-// パスは捨てるので展開を含んでよいが、起点とフラグに展開があれば値を決められないため deny に倒す。
+// parseWorktreeAddArguments は `add` 以降の引数を読む。issue が空でなければ deny の理由である。
+// -b と -B はブランチ名ごと読み飛ばす。ブランチを作らないことは rewriteContext が agent に伝える。
 // 引用されていない展開が空や複数語になると git 側では位置引数がずれるが、書かれた位置どおりに読む。
-// commentlint:allow-long -- 展開を許す位置と、引用なしの展開を許す代償を残す
-func rewriteWorktreeAddArguments(arguments []shellWord) worktreeAddVerdict {
+func parseWorktreeAddArguments(arguments []shellWord) (parsed worktreeAddArguments, issue string) {
 	var positional []shellWord
 	positionalOnly := false
-	for _, argument := range arguments {
+	for index := 0; index < len(arguments); index++ {
+		argument := arguments[index]
 		value := argument.value
+		name, _, _ := strings.Cut(value, "=")
 		switch {
 		case positionalOnly || !strings.HasPrefix(value, "-") || value == "-":
 			positional = append(positional, argument)
-			continue
+		case value == "-b" || value == "-B":
+			index++
+		case strings.HasPrefix(value, "-b") || strings.HasPrefix(value, "-B"):
 		case argument.expanded:
-			return denyWorktreeAdd(denyReasonUnsupported)
+			return worktreeAddArguments{}, denyReasonUnsupported
 		case value == "--":
 			positionalOnly = true
-			continue
 		case value == "-h" || value == "--help":
 			// usage は git 自身に出させる。worktree は作られない。
-			return ignoreWorktreeAdd()
-		}
-		name := value
-		if index := strings.Index(name, "="); index > 0 {
-			name = name[:index]
-		}
-		switch {
-		case worktreeAddDroppableFlags[name]:
-		case worktreeAddBranchFlags[name]:
-			return denyWorktreeAdd(denyReasonBranchCreation)
-		default:
-			return denyWorktreeAdd(denyReasonUnsupported)
+			return worktreeAddArguments{help: true}, ""
+		case name == "--orphan":
+			return worktreeAddArguments{}, denyReasonOrphan
+		case !worktreeAddDroppableFlags[name]:
+			return worktreeAddArguments{}, denyReasonUnsupported
 		}
 	}
-	if len(positional) == 0 || len(positional) > 2 {
-		return denyWorktreeAdd(denyReasonUnsupported)
+	switch len(positional) {
+	case 1:
+		return worktreeAddArguments{path: positional[0]}, ""
+	case 2:
+		return worktreeAddArguments{path: positional[0], startPoint: positional[1]}, ""
+	default:
+		return worktreeAddArguments{}, denyReasonUnsupported
 	}
-	startPoint := ""
-	if len(positional) == 2 {
-		if positional[1].expanded {
-			return denyWorktreeAdd(denyReasonExpandedStartPoint)
-		}
-		startPoint = positional[1].value
-	}
-	command, ok := wxNewCommand(startPoint)
-	if !ok {
-		return denyWorktreeAdd(denyReasonStartPoint)
-	}
-	return worktreeAddVerdict{decision: worktreeAddRewrite, command: command, path: positional[0], startPoint: startPoint}
-}
-
-// wxNewCommand は git worktree add の起点を wx new の呼び出しへ写す。
-// 16 進だけの起点は object 名として --commit へ写す。同名の branch があれば wx new 側が拒否する。
-// 受理する文字を 16 進と下の branch 名に限るので、組み立てたコマンド行に shell の引用が要らない。
-func wxNewCommand(startPoint string) (string, bool) {
-	if startPoint == "" || startPoint == "HEAD" {
-		return "wx new", true
-	}
-	if gitx.IsHexObjectName(startPoint) {
-		return "wx new --commit " + startPoint, true
-	}
-	branch := strings.TrimPrefix(startPoint, "origin/")
-	if !isPlainBranchName(branch) {
-		return "", false
-	}
-	return "wx new --branch " + branch, true
-}
-
-// isPlainBranchName は wx new --branch へそのまま渡せる名前かを判定する。
-// 値は internal/pool を経て gitx.ResolveRef へ渡り、refs/heads と refs/remotes/origin しか引かない。
-// SHA・tag・revision 式は必ず失敗し、`=` は repo=branch セレクタとして解釈されるため受け付けない。
-// SHA は呼び出し側が先に --commit へ振り分けるが、`origin/<16 進>` もここで branch として通さない。
-// commentlint:allow-long -- 受理条件の由来（ResolveRef と repo セレクタ）を残す
-func isPlainBranchName(name string) bool {
-	if name == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") {
-		return false
-	}
-	if strings.HasPrefix(name, "refs/") || strings.Contains(name, "..") || gitx.IsHexObjectName(name) {
-		return false
-	}
-	for _, char := range []byte(name) {
-		switch {
-		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9':
-		case char == '.' || char == '_' || char == '-' || char == '/' || char == '+':
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // gitRepositoryOptions は git 自身に別リポジトリを見せる大域オプションである。
@@ -425,10 +323,20 @@ var gitGlobalOptionsWithValue = map[string]bool{
 }
 
 // worktreeAddCandidate は git worktree add と同定した segment の中身である。
-// arguments は `add` 以降の引数、directories は git -C の値で、issue は候補ではあるが書き換えられない理由である。
+// assignments は先頭の環境変数の指定、arguments は `add` 以降の引数、directories は git -C の値で、issue は候補ではあるが書き換えられない理由である。
 type worktreeAddCandidate struct {
-	arguments, directories []shellWord
-	issue                  string
+	assignments, arguments, directories []shellWord
+	issue                               string
+}
+
+// repositoryVariable は、git の参照先か wx new 自身の動作を差し替える環境変数かを返す。
+func repositoryVariable(name string) bool {
+	switch name {
+	case "HOME", "PATH", "PWD", "CDPATH":
+		return true
+	default:
+		return strings.HasPrefix(name, "GIT_") || strings.HasPrefix(name, "WX_")
+	}
 }
 
 // gitWorktreeAddArguments は segment が git worktree add かを判定し、`add` 以降の引数を返す。
@@ -439,9 +347,12 @@ func gitWorktreeAddArguments(segment []shellWord) (candidate worktreeAddCandidat
 	issue := ""
 	// 先頭の `NAME=value` は環境変数の指定で、git の参照先を差し替え得る。
 	for index < len(segment) && isAssignmentWord(segment[index].value) {
+		if name, _, _ := strings.Cut(segment[index].value, "="); repositoryVariable(name) {
+			issue = denyReasonOtherRepository
+		}
 		index++
-		issue = denyReasonOtherRepository
 	}
+	assignments := segment[:index]
 	if index >= len(segment) || filepath.Base(segment[index].value) != "git" {
 		return worktreeAddCandidate{}, false
 	}
@@ -470,7 +381,7 @@ func gitWorktreeAddArguments(segment []shellWord) (candidate worktreeAddCandidat
 	if index+1 >= len(segment) || segment[index].value != "worktree" || segment[index+1].value != "add" {
 		return worktreeAddCandidate{}, false
 	}
-	return worktreeAddCandidate{arguments: segment[index+2:], directories: directories, issue: issue}, true
+	return worktreeAddCandidate{assignments: assignments, arguments: segment[index+2:], directories: directories, issue: issue}, true
 }
 
 func isAssignmentWord(word string) bool {
@@ -519,6 +430,10 @@ func nestedWorktreeAdd(segments [][]shellWord) bool {
 type shellWord struct {
 	value                            string
 	expanded, quoted, globbed, tilde bool
+	// source は command に書かれた原文で、lexPolicyCommand の語から作ったときだけ入る。
+	source string
+	// relocatable が偽の語は、cd の後で展開すると値が変わり得る。source と同じときだけ意味を持つ。
+	relocatable bool
 }
 
 // shellSeparators は segment を切る shell の演算子とリダイレクトである。

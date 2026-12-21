@@ -88,16 +88,18 @@
    受理条件は`<絶対パス> hook <event>`ちょうどの形なので、agent設定側に条件分岐ラッパーを挟んでも受理されない。
    `WX_SESSION_ID`の有無による素通りはwx側（`internal/agent/hook.go`）で判定するため、ラッパーはそもそも不要である。
 
-   `pre-tool-use` hookは準備中のツール呼び出しを止めるほか、agentが単独で実行しようとした`git worktree add`をツール入力の書き換えで`wx new`へ写す。
+   `pre-tool-use` hookは準備中のツール呼び出しを止めるほか、agentが実行しようとした`git worktree add`をツール入力の書き換えで`wx new --link <元のパス> --start-point <元の起点>`へ写す。
    素のworktreeはslotの準備も保存も返却も受けられないためで、安全に写せない形は写し方を案内して拒否する。
    判定はコマンド文字列の静的な解析だけで行い、候補を同定できない入力は通す。
    `git -C`だけは、値がworkspace内のrepositoryを指すかをファイルシステムで確かめ、そのディレクトリで`wx new`を実行する形へ写す。
    multi-repository workspaceの`repo=`セレクタへ写さないのは、slot内のディレクトリ名がsource側のrepository名と一致する保証がないためである。
    また`git -C`が作るのはそのrepository単独のworktreeで、repository内で実行した`wx new`も単独のrepositoryを貸し出すので意味が揃う。
-   連結の中では、パスを指定した変数に貸出先を代入して後続へ渡す。
-   固定パスは、直後の`&& cd`と同じ行き先を指し、残りのコマンドが元のパスを参照しないと静的に確認できる場合に、`cd`と一緒に置き換える。
-   貸出に失敗すると`&&`で後続が止まる。`;`などで作成後の処理が貸出の成否に関係なく走る形は拒否する。
-   前にある`cd`は追い、workspace内に静的に解決できる場合だけ受け付ける。
+   置き換えるのは`git worktree add`の範囲だけで、前後のコマンドとパス・起点の字句は原文のまま残す。
+   元のパスが貸出先へのsymlinkになるので、後続のコマンドと別のツール呼び出しは元のパスを使い続けられる。
+   起点は`wx new`が実行時に解決するため、変数やリビジョン式でも受け付ける。
+   `--branch`へ写さないのは、remote追跡ブランチを指定しても古いローカルブランチが起点になり得るためである。
+   `-b`のブランチは作らず、detachedのままであることとpushの方法をagentに伝える。
+   前にある`cd`は追い、走り得るディレクトリのすべてがworkspace内のrepositoryに決まる場合だけ受け付ける。
 
    管理下のsessionでは、同じhookが`Agent(isolation="worktree")`を拒否し、wx管理外のworktreeがlink ruleの適用を受けずに残るのを防ぐ。
    `Agent(isolation="worktree")`はwxの外で起動したsessionでも、cwdのworkspaceの保存済み方針が`hot`か`cold`なら拒否する。
@@ -109,6 +111,7 @@
    attachの判定はcdとサブシェルを追って各git呼び出しの実行先を決め、対象のgit呼び出しを含むのに実行先や引数を静的に決められない場合は見逃しを避けて拒否する。
    判定は1回のhookで1つだけ出し、`git worktree add`の書き換えを優先する。
    ただし書き換えはallowで返り、連結の残りもそのまま走るので、管理下のsessionでは書き換え後のcommandをattachの判定に通し、拒否ならそちらを出す。
+   貸出先はまだ存在しないので、書き換えた`git worktree add`のパスをlinked worktreeとみなして判定する。
    拒否はdaemonを必要としないので準備完了を待たずに出し、書き換えだけを準備完了の後に出す。daemonに届かずhookが失敗で終わると、agentは操作を通してしまうためである。
 
    この書き換えは`wx -n`（`--no-worktree`）の直接起動でも効く。
@@ -129,6 +132,13 @@
    この照合により、Codexの補助threadやClaude Codeの`/clear`で紐付けを移した旧IDの終了通知は貸出に影響しない。
    ただしsession-end hookはエージェント本体より先に走ることがあるため、clientまたはエージェントのプロセスが生きている間は返却しない。
    前面clientの終了通知か、daemonのorphan reconcileが「もう書き手がいない」ことを確認してから先へ進む。
+
+   `wx new --link`のsymlinkは貸出と寿命を揃え、返却時にdaemonが消す。
+   返却後のslotは再開で再び貸し出されることがあり、残したsymlinkは他のsessionの作業場所を指し得るためである。
+   後始末は返却の確定後、snapshotのジョブを積む前に行う。親のworktreeの中に作られたsymlinkを、親のsnapshotへ入れないためである。
+   失敗しても返却は進め、記録を残して周期処理が再試行する。削除してよい条件は[所有権証明](ownership.md)にある。
+   作成はclientが担うため、準備中に親が終了すると後始末が作成より先に終わり得る。
+   clientは作成後に貸出が使用中であることをdaemonへ確認し、返却済みなら自分で消す。
 
 5. **アーカイブ** — SNAPSHOTジョブが2種類のスナップショットを取る。
    リポジトリごとのHEAD・index・worktreeは**ソースリポジトリ側の**保護オブジェクトとrefになる。

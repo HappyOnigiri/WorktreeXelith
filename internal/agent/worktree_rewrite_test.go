@@ -17,45 +17,49 @@ func TestClassifyWorktreeAddCommand(t *testing.T) {
 		rewrite  string
 		reason   string
 	}{
-		{name: "literal Bash script", command: literalBash + "git worktree " + "add x'", decision: worktreeAddDeny, reason: denyReasonCompound},
-		{name: "detached HEAD", command: "git worktree add --detach /tmp/x HEAD", decision: worktreeAddRewrite, rewrite: "wx new"},
-		{name: "no start point", command: "git worktree add ../wt", decision: worktreeAddRewrite, rewrite: "wx new"},
-		{name: "branch start point", command: "git worktree add x feature", decision: worktreeAddRewrite, rewrite: "wx new --branch feature"},
-		{name: "remote start point", command: "git worktree add x origin/feature/one", decision: worktreeAddRewrite, rewrite: "wx new --branch feature/one"},
-		{name: "absolute git", command: "/usr/bin/git worktree add -f --no-checkout x", decision: worktreeAddRewrite, rewrite: "wx new"},
-		{name: "quoted path", command: `git worktree add "/tmp/dir with space" main`, decision: worktreeAddRewrite, rewrite: "wx new --branch main"},
-		{name: "compound without a matching cd", command: "git worktree add x && cd y", decision: worktreeAddDeny, reason: denyReasonCompound},
-		{name: "redirect", command: "git worktree add x > log", decision: worktreeAddDeny, reason: denyReasonCompound},
-		{name: "nested shell", command: `sh -c 'git worktree add x'`, decision: worktreeAddDeny, reason: denyReasonCompound},
-		// cwd を持たない payload では相対の -C を解決できない。
-		{name: "relative directory without cwd", command: "git -C other worktree add x", decision: worktreeAddDeny, reason: denyReasonDirectory},
-		{name: "directory twice", command: "git -C a -C b worktree add x", decision: worktreeAddDeny, reason: denyReasonUnsupported},
-		{name: "expanded directory", command: `git -C "$CS_ROOT/server" worktree add --detach "$WT" 3139d393c8470d47e7cf30810580acad50a907e7`, decision: worktreeAddDeny, reason: denyReasonExpandedDirectory},
-		{name: "git dir", command: "git --git-dir=/other/.git worktree add x", decision: worktreeAddDeny, reason: denyReasonOtherRepository},
-		{name: "environment assignment", command: "GIT_DIR=/other git worktree add x", decision: worktreeAddDeny, reason: denyReasonOtherRepository},
-		{name: "branch creation", command: "git worktree add -b feature x", decision: worktreeAddDeny, reason: denyReasonBranchCreation},
-		{name: "orphan", command: "git worktree add --orphan x", decision: worktreeAddDeny, reason: denyReasonBranchCreation},
-		{name: "revision expression", command: "git worktree add x HEAD~1", decision: worktreeAddDeny, reason: denyReasonStartPoint},
-		{name: "object name", command: "git worktree add --detach /abs/wt 3139d393c8470d47e7cf30810580acad50a907e7", decision: worktreeAddRewrite, rewrite: "wx new --commit 3139d393c8470d47e7cf30810580acad50a907e7"},
-		{name: "short object name", command: "git worktree add -q --detach /tmp/wt 801e2e09", decision: worktreeAddRewrite, rewrite: "wx new --commit 801e2e09"},
-		{name: "remote object name", command: "git worktree add x origin/1a2b3c4d5e", decision: worktreeAddDeny, reason: denyReasonStartPoint},
-		{name: "repository selector", command: "git worktree add x repo=main", decision: worktreeAddDeny, reason: denyReasonStartPoint},
-		{name: "unknown flag", command: "git worktree add --lock x", decision: worktreeAddDeny, reason: denyReasonUnsupported},
-		// パスは捨てるので、展開があっても書き換える。
-		{name: "expanded path", command: `git worktree add "$TMPDIR/x"`, decision: worktreeAddRewrite, rewrite: "wx new"},
-		{name: "quoted variable path", command: `git worktree add --detach "$WT" origin/main`, decision: worktreeAddRewrite, rewrite: "wx new --branch main"},
-		{name: "unquoted variable path", command: "git worktree add -q --detach $W origin/prod", decision: worktreeAddRewrite, rewrite: "wx new --branch prod"},
-		{name: "command substitution path", command: `git worktree add --detach "$(mktemp -d)/wt" 801e2e09`, decision: worktreeAddRewrite, rewrite: "wx new --commit 801e2e09"},
-		{name: "expanded start point", command: `git worktree add --detach /tmp/wt "$REV"`, decision: worktreeAddDeny, reason: denyReasonExpandedStartPoint},
-		{name: "expanded flag", command: "git worktree add --$MODE /tmp/wt", decision: worktreeAddDeny, reason: denyReasonUnsupported},
-		// パスを変数で後続へ渡す連結は、その変数へ貸出のパスを入れる形に書き換える。
-		{name: "variable path in compound", command: `WT=/tmp/wt; git worktree add --detach "$WT" 3139d393c8470d47e7cf30810580acad50a907e7 && cd "$WT"`, decision: worktreeAddRewrite, rewrite: `WT=/tmp/wt; WT=$(wx new --commit 3139d393c8470d47e7cf30810580acad50a907e7) && echo "WT=$WT" && cd "$WT"`},
-		// 書き換えられない連結は、展開を含んでいても展開ではなく連結を理由に拒否する。
-		{name: "variable path followed by semicolon", command: `WT=/tmp/wt; git worktree add --detach "$WT" 3139d393c8470d47e7cf30810580acad50a907e7; cd "$WT"`, decision: worktreeAddDeny, reason: denyReasonCompound},
-		{name: "branch creation from remote", command: "git worktree add -b feature/x /abs/wt origin/feature/x", decision: worktreeAddDeny, reason: denyReasonBranchCreation},
+		{name: "literal Bash script", command: literalBash + "git worktree " + "add x'", decision: worktreeAddDeny, reason: denyReasonWrapped},
+		{name: "detached HEAD", command: `git worktree add --detach /tmp/x HEAD`, decision: worktreeAddRewrite, rewrite: `wx new --link /tmp/x --start-point HEAD`},
+		{name: "no start point", command: `git worktree add ../wt`, decision: worktreeAddRewrite, rewrite: `wx new --link ../wt --start-point HEAD`},
+		{name: "branch start point", command: `git worktree add x feature`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point feature`},
+		{name: "remote start point", command: `git worktree add x origin/feature/one`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point origin/feature/one`},
+		{name: "absolute git", command: `/usr/bin/git worktree add -f --no-checkout x`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD`},
+		{name: "quoted path", command: `git worktree add "/tmp/dir with space" main`, decision: worktreeAddRewrite, rewrite: `wx new --link "/tmp/dir with space" --start-point main`},
+		{name: "home path", command: `git worktree add ~/wt main`, decision: worktreeAddRewrite, rewrite: `wx new --link ~/wt --start-point main`},
+		{name: "options after the path", command: `git worktree add x main --detach`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point main`},
+		{name: "end of options", command: `git worktree add -- x main`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point main`},
+		{name: "previous branch", command: `git worktree add x -`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point -`},
+		{name: "branch creation", command: `git worktree add -b feature x`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD`},
+		{name: "forced branch creation from remote", command: `git worktree add --track -B "$B" /abs/wt origin/feature/x`, decision: worktreeAddRewrite, rewrite: `wx new --link /abs/wt --start-point origin/feature/x`},
+		{name: "attached branch name", command: `git worktree add -bfeature x main`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point main`},
+		{name: "revision expression", command: `git worktree add x HEAD~1`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD~1`},
+		{name: "object name", command: `git worktree add -q --detach /tmp/wt 801e2e09`, decision: worktreeAddRewrite, rewrite: `wx new --link /tmp/wt --start-point 801e2e09`},
+		{name: "expanded path", command: `git worktree add "$TMPDIR/x"`, decision: worktreeAddRewrite, rewrite: `wx new --link "$TMPDIR/x" --start-point HEAD`},
+		{name: "quoted substitution path", command: `git worktree add --detach "$(mktemp -d)/wt" 801e2e09`, decision: worktreeAddRewrite, rewrite: `wx new --link "$(mktemp -d)/wt" --start-point 801e2e09`},
+		{name: "unquoted substitution path", command: `git worktree add --detach $(mktemp -d)/wt-$(date +%s) "$REV"`, decision: worktreeAddRewrite, rewrite: `wx new --link $(mktemp -d)/wt-$(date +%s) --start-point "$REV"`},
+		{name: "backquoted start point", command: "git worktree add x `git rev-parse HEAD`", decision: worktreeAddRewrite, rewrite: "wx new --link x --start-point `git rev-parse HEAD`"},
+		{name: "unrelated variable", command: `LC_ALL=C git worktree add x`, decision: worktreeAddRewrite, rewrite: `LC_ALL=C wx new --link x --start-point HEAD`},
+		{name: "continued lines", command: "git worktree add \\\n  -b topic \\\n  x \\\n  main", decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point main`},
+		{name: "redirect", command: `git worktree add x > log`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD > log`},
+		{name: "redirect between arguments", command: `git worktree add x 2>/dev/null main`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point main 2>/dev/null`},
+		{name: "compound", command: `git worktree add x && cd y`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD && cd y`},
+		{name: "heredoc after candidate", command: "git worktree add x && cat <<'EOF'\ntext\nEOF", decision: worktreeAddRewrite, rewrite: "wx new --link x --start-point HEAD && cat <<'EOF'\ntext\nEOF"},
+		{name: "quoted heredoc operator", command: `git worktree add x && echo "a << b"`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD && echo "a << b"`},
+		{name: "nested shell", command: `sh -c 'git worktree add x'`, decision: worktreeAddDeny, reason: denyReasonWrapped},
+		{name: "relative directory without cwd", command: `git -C other worktree add x`, decision: worktreeAddDeny, reason: denyReasonDirectory},
+		{name: "directory twice", command: `git -C a -C b worktree add x`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "expanded directory", command: `git -C "$CS_ROOT/server" worktree add --detach "$WT" 3139d39`, decision: worktreeAddDeny, reason: denyReasonExpandedDirectory},
+		{name: "git dir", command: `git --git-dir=/other/.git worktree add x`, decision: worktreeAddDeny, reason: denyReasonOtherRepository},
+		{name: "environment assignment", command: `GIT_DIR=/other git worktree add x`, decision: worktreeAddDeny, reason: denyReasonOtherRepository},
+		{name: "exported git dir", command: `export GIT_DIR=/other; git worktree add x`, decision: worktreeAddDeny, reason: denyReasonOtherRepository},
+		{name: "orphan", command: `git worktree add --orphan x`, decision: worktreeAddDeny, reason: denyReasonOrphan},
+		{name: "unknown flag", command: `git worktree add --lock x`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "expanded flag", command: `git worktree add --$MODE /tmp/wt`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
 		{name: "unterminated quote", command: `git worktree add 'x`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
-		{name: "missing path", command: "git worktree add", decision: worktreeAddDeny, reason: denyReasonUnsupported},
-		{name: "extra positional", command: "git worktree add x main extra", decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "missing path", command: `git worktree add`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "missing branch name", command: `git worktree add -b`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "extra positional", command: `git worktree add x main extra`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "unterminated subshell", command: `(git worktree add x`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
+		{name: "unopened subshell", command: `git worktree add x)`, decision: worktreeAddDeny, reason: denyReasonUnsupported},
 		{name: "help", command: "git worktree add -h", decision: worktreeAddIgnore},
 		{name: "other subcommand", command: "git worktree list", decision: worktreeAddIgnore},
 		{name: "other git command", command: "git status --short", decision: worktreeAddIgnore},
@@ -70,8 +74,6 @@ func TestClassifyWorktreeAddCommand(t *testing.T) {
 		// 本文の後ろの候補は素通しになる。終端語を同定しない代償で、誤 deny より軽いと判断した。
 		{name: "worktree add after heredoc", command: "cat <<'EOF'\ntext\nEOF\ngit worktree add x", decision: worktreeAddIgnore},
 		{name: "here string", command: "grep worktree <<< 'git worktree add x'", decision: worktreeAddIgnore},
-		{name: "heredoc after candidate", command: "git worktree add x && cat <<'EOF'\ntext\nEOF", decision: worktreeAddDeny, reason: denyReasonCompound},
-		{name: "quoted heredoc operator", command: `git worktree add x && echo "a << b"`, decision: worktreeAddDeny, reason: denyReasonCompound},
 		{name: "assignment-only command", command: "WX_FLAG=value", decision: worktreeAddIgnore},
 		{name: "git global option without subcommand", command: "git --quiet", decision: worktreeAddIgnore},
 		{name: "git worktree without subcommand", command: "git worktree", decision: worktreeAddIgnore},
@@ -80,7 +82,7 @@ func TestClassifyWorktreeAddCommand(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			verdict := classifyWorktreeAddCommand(t.Context(), test.command, worktreeAddLocation{})
+			verdict := classifyWorktreeAddCommand(test.command, worktreeAddLocation{})
 			if verdict.decision != test.decision {
 				t.Fatalf("decision=%d, want %d (reason=%q command=%q)", verdict.decision, test.decision, verdict.reason, verdict.command)
 			}
@@ -116,8 +118,8 @@ func TestIsAssignmentWordBoundaries(t *testing.T) {
 // TestDenyGuidanceCoversEveryReason は deny の理由が形ごとに異なり、どれにも wx new の案内があることを確認する。
 func TestDenyGuidanceCoversEveryReason(t *testing.T) {
 	reasons := []string{
-		denyReasonCompound, denyReasonOtherRepository, denyReasonDirectory, denyReasonExpandedDirectory,
-		denyReasonBranchCreation, denyReasonStartPoint, denyReasonExpandedStartPoint, denyReasonUnsupported,
+		denyReasonWrapped, denyReasonOtherRepository, denyReasonDirectory, denyReasonExpandedDirectory,
+		denyReasonWorkingDirectory, denyReasonOrphan, denyReasonUnsupported,
 	}
 	seen := map[string]bool{}
 	for _, reason := range reasons {
@@ -174,7 +176,7 @@ func TestCommandRunsInWorkspace(t *testing.T) {
 // 部分 merge を前提にすると description や timeout のような未知フィールドが落ちる。
 func TestWorktreeAddHookOutputKeepsUnknownToolInputFields(t *testing.T) {
 	payload := []byte(`{"cwd":"/wx/slot","tool_name":"Bash","tool_input":{"command":"git worktree add x feature","description":"branch out","timeout":120}}`)
-	output, ok := worktreeAddHookOutput(t.Context(), payload, "/wx/slot")
+	output, ok := worktreeAddHookOutput(payload, "/wx/slot")
 	if !ok {
 		t.Fatal("payload was not rewritten")
 	}
@@ -186,7 +188,7 @@ func TestWorktreeAddHookOutputKeepsUnknownToolInputFields(t *testing.T) {
 	if err := json.Unmarshal(specific.UpdatedInput["command"], &command); err != nil {
 		t.Fatal(err)
 	}
-	if command != "wx new --branch feature" {
+	if command != "wx new --link x --start-point feature" {
 		t.Fatalf("command=%q", command)
 	}
 	if string(specific.UpdatedInput["description"]) != `"branch out"` || string(specific.UpdatedInput["timeout"]) != "120" {
@@ -211,7 +213,7 @@ func TestWorktreeAddHookOutputResolvesDirectoryFromPayloadCWD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, ok := worktreeAddHookOutput(t.Context(), payload, root)
+	output, ok := worktreeAddHookOutput(payload, root)
 	if !ok || output.HookSpecificOutput.PermissionDecision != "allow" {
 		t.Fatalf("output=%+v ok=%v, want a rewrite", output.HookSpecificOutput, ok)
 	}
@@ -219,7 +221,7 @@ func TestWorktreeAddHookOutputResolvesDirectoryFromPayloadCWD(t *testing.T) {
 	if err := json.Unmarshal(output.HookSpecificOutput.UpdatedInput["command"], &command); err != nil {
 		t.Fatal(err)
 	}
-	if want := "(cd '" + server + "' && wx new --commit 3139d39)"; command != want {
+	if want := "(cd '" + server + "' && wx new --link /abs/wt --start-point 3139d39)"; command != want {
 		t.Fatalf("command=%q, want %q", command, want)
 	}
 }
@@ -233,22 +235,22 @@ func TestWorktreeAddHookOutputIgnoresUnusablePayloads(t *testing.T) {
 		`{"tool_input":{"command":["git","worktree","add","x"]}}`,
 		`{"cwd":"/elsewhere","tool_input":{"command":"git worktree add x"}}`,
 	} {
-		if _, ok := worktreeAddHookOutput(t.Context(), []byte(payload), "/wx/slot"); ok {
+		if _, ok := worktreeAddHookOutput([]byte(payload), "/wx/slot"); ok {
 			t.Fatalf("payload %q produced a decision", payload)
 		}
 	}
 }
 
 func TestWorktreeAddHookDeniesWithoutUpdatedInput(t *testing.T) {
-	payload := []byte(`{"cwd":"/wx/slot","tool_input":{"command":"git worktree add -b feature x"}}`)
-	output, ok := worktreeAddHookOutput(t.Context(), payload, "/wx/slot")
+	payload := []byte(`{"cwd":"/wx/slot","tool_input":{"command":"git worktree add --orphan x"}}`)
+	output, ok := worktreeAddHookOutput(payload, "/wx/slot")
 	if !ok {
-		t.Fatal("branch creation was not denied")
+		t.Fatal("orphan was not denied")
 	}
 	if output.HookSpecificOutput.PermissionDecision != "deny" || output.HookSpecificOutput.UpdatedInput != nil {
 		t.Fatalf("deny output=%+v", output.HookSpecificOutput)
 	}
-	if output.HookSpecificOutput.PermissionDecisionReason != denyReasonBranchCreation+" "+denyGuidance[denyReasonBranchCreation] {
+	if output.HookSpecificOutput.PermissionDecisionReason != denyReasonOrphan+" "+denyGuidance[denyReasonOrphan] {
 		t.Fatalf("deny reason=%q", output.HookSpecificOutput.PermissionDecisionReason)
 	}
 	encoded, err := json.Marshal(output)
@@ -267,7 +269,7 @@ func TestPreToolUseHookDecidesAfterReadiness(t *testing.T) {
 		name, fixture, command, want string
 	}{
 		{name: "claude rewrite", fixture: "claude-2.1.258-pre-tool-use.json", command: "git worktree add --detach /tmp/x HEAD", want: "allow"},
-		{name: "codex deny", fixture: "codex-0.151.0-pre-tool-use-exec.json", command: "git worktree add -b feature /tmp/x", want: "deny"},
+		{name: "codex deny", fixture: "codex-0.151.0-pre-tool-use-exec.json", command: "git worktree add --orphan /tmp/x", want: "deny"},
 		{name: "claude untouched", fixture: "claude-2.1.258-pre-tool-use.json", command: `grep -rn "git worktree add" .`, want: ""},
 	}
 	for index, test := range tests {

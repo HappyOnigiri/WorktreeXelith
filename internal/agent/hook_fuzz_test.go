@@ -25,6 +25,7 @@ func FuzzHookPayload(f *testing.F) {
 		`{"cwd":"/wx/slot","tool_input":{"command":"git worktree add '"}}`,
 		`{"cwd":"/wx/slot","tool_input":{"command":"git worktree add x $(git rev-parse HEAD)"}}`,
 		`{"cwd":"/wx/slot","tool_input":{"command":"git worktree add --detach /abs/wt 3139d39"}}`,
+		`{"cwd":"/wx/slot","tool_input":{"command":"for b in a b; do git worktree add -b $b $(mktemp -d)/$b 2>&1 | tail -1; done"}}`,
 		`{"cwd":"/wx/slot","tool_input":{"command":"WT=/x; git worktree add --detach \"$WT\" 3139d39 && cd \"$WT\""}}`,
 	} {
 		f.Add([]byte(seed))
@@ -63,10 +64,9 @@ func FuzzHookPayload(f *testing.F) {
 }
 
 // checkWorktreeAddHookOutput は pre-tool-use の判定が満たすべき不変条件を確かめる。
-// 書き換え先は次の shell がそのまま解釈するため、引用の要る文字を含んではいけない。
 func checkWorktreeAddHookOutput(t *testing.T, payload []byte) {
 	t.Helper()
-	output, ok := worktreeAddHookOutput(t.Context(), payload, "/wx/slot")
+	output, ok := worktreeAddHookOutput(payload, "/wx/slot")
 	if !ok {
 		if output.SystemMessage != "" || output.HookSpecificOutput.PermissionDecision != "" {
 			t.Fatalf("ignored payload returned output %+v", output)
@@ -87,37 +87,22 @@ func checkWorktreeAddHookOutput(t *testing.T, payload []byte) {
 		if err := json.Unmarshal(specific.UpdatedInput["command"], &command); err != nil {
 			t.Fatalf("updatedInput has no string command: %v", err)
 		}
-		if specific.AdditionalContext == compoundRewriteContext {
-			checkCompoundRewrite(t, command)
-			return
-		}
-		// fuzz の cwd と root は実在しないので、git -C を cd へ写す書き換えは起こらない。
-		if !strings.HasPrefix(command, "wx new") {
-			t.Fatalf("rewritten command=%q", command)
-		}
-		if strings.ContainsAny(command, "\"'`$\\;&|<>()\n\r\t") {
-			t.Fatalf("rewritten command needs quoting: %q", command)
-		}
-		fields := strings.Fields(command)
-		if len(fields) != 2 && (len(fields) != 4 || (fields[2] != "--branch" && fields[2] != "--commit")) {
-			t.Fatalf("rewritten command has an unexpected shape: %q", command)
-		}
+		checkRewrittenCommand(t, command)
 	default:
 		t.Fatalf("unexpected permissionDecision %q", specific.PermissionDecision)
 	}
 }
 
-// checkCompoundRewrite は連結の書き換えが切り貼りで構文を壊さず、git worktree add を残さないことを確かめる。
-func checkCompoundRewrite(t *testing.T, command string) {
+// checkRewrittenCommand は書き換えが切り貼りで構文を壊さず、実行される git worktree add を残さないことを確かめる。
+func checkRewrittenCommand(t *testing.T, command string) {
 	t.Helper()
-	if !strings.Contains(command, "=$(wx new") {
-		t.Fatalf("compound rewrite has no wx new assignment: %q", command)
+	if !strings.Contains(command, "wx new --link ") {
+		t.Fatalf("rewritten command has no wx new: %q", command)
 	}
-	tokens, ok := lexPolicyCommand(command)
-	if !ok {
-		t.Fatalf("compound rewrite is not well formed: %q", command)
+	if _, ok := lexPolicyCommand(command); !ok {
+		t.Fatalf("rewritten command is not well formed: %q", command)
 	}
-	if candidates, _ := scanCompoundTokens(tokens); candidates != 0 {
-		t.Fatalf("compound rewrite still runs git worktree add: %q", command)
+	if verdict := classifyWorktreeAddCommand(command, worktreeAddLocation{cwd: "/wx/slot", root: "/wx/slot"}); verdict.decision == worktreeAddRewrite {
+		t.Fatalf("rewritten command still runs git worktree add: %q", command)
 	}
 }
