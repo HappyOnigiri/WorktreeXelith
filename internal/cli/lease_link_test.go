@@ -102,6 +102,26 @@ func TestRunLeaseNewRejectsAnOccupiedLinkBeforeLeasing(t *testing.T) {
 	}
 }
 
+// 空文字と / は cwd に読み替えず、空の作業ディレクトリを残したまま拒否する。
+func TestRunLeaseNewRejectsAnEmptyLinkInAnEmptyDirectory(t *testing.T) {
+	client, handler, repo, _ := linkFixture(t)
+	empty := filepath.Join(repo, "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", "/", "//"} {
+		if exit := client.WithLeaseLink(path).RunLeaseNewFrom(context.Background(), empty, nil, nil, false); exit != 1 {
+			t.Errorf("%q: exit=%d, want 1", path, exit)
+		}
+		if info, err := os.Lstat(empty); err != nil || !info.IsDir() {
+			t.Fatalf("%q: working directory info=%v err=%v, want it untouched", path, info, err)
+		}
+	}
+	if methods := recordedMethods(handler); slices.Contains(methods, "ResolveAndLease") {
+		t.Fatalf("methods=%v, want no lease", methods)
+	}
+}
+
 // 複数 repository の workspace 全体を 1 つのパスへ結び付けない。
 func TestRunLeaseNewRejectsALinkOutsideARepository(t *testing.T) {
 	client, handler, base, ctx := leaseFixture(t)

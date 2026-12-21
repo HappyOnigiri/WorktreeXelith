@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -84,7 +85,11 @@ func resolveStartPoint(ctx context.Context, runner *gitx.Runner, cwd, revision s
 // 既にあるものは、空のディレクトリを除いて変更しない。
 // 途中の symlink と .. の解釈を OS に任せるため、親を解決するまで字句上の正規化をしない。
 func prepareLeaseLink(cwd, path string) (string, error) {
-	path = strings.TrimRight(path, "/")
+	requested := path
+	// 空のまま cwd に連結すると cwd 自体を指し、空の作業ディレクトリを symlink に置き換えてしまう。
+	if path = strings.TrimRight(path, "/"); path == "" {
+		return "", i18n.NewError("cli.new.link_invalid", map[string]any{"Path": strconv.Quote(requested)})
+	}
 	if !filepath.IsAbs(path) {
 		path = cwd + "/" + path
 	}
