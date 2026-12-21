@@ -38,17 +38,24 @@ func unsavedSubmoduleFinding(slot state.ProtectedSlot) diag.Finding {
 	for _, entry := range slot.Submodules {
 		details = append(details, unsavedSubmoduleDetail(entry))
 	}
+	action := "commit and push that work from inside the submodule, or copy it out of the slot directory yourself; wx keeps this slot out of automatic reclamation until you delete it with wx clear --discard, but the recovery snapshot still expires on its own retention, and resuming that session stops working once it does"
+	actionID := "diag.submodule.unsaved_action"
+	// 隔離 slot の回収は未保全の記録を見ないので、残り続けるとは案内しない。
+	if slot.State == "QUARANTINED" {
+		action = "commit and push that work from inside the submodule, or copy it out of the slot directory yourself before the quarantine retention elapses; this slot is quarantined, so wx then deletes it together with that work, and wx clear --discard deletes it sooner"
+		actionID = "diag.submodule.unsaved_quarantined_action"
+	}
 	return diag.Finding{
 		Check: diag.CheckUnsavedSubmodules, Severity: diag.SeverityProblem,
 		Summary: "a slot holds submodule work that its recovery snapshot does not contain",
 		Target:  slot.Path,
 		Cause:   "the recovery snapshot saves each submodule it can, and " + strconv.Itoa(len(slot.Submodules)) + " submodule(s) of this slot hold work it cannot save",
-		Action:  "commit and push that work from inside the submodule, or copy it out of the slot directory yourself; wx keeps this slot out of automatic reclamation until you delete it with wx clear --discard, but the recovery snapshot still expires on its own retention, and resuming that session stops working once it does",
+		Action:  action,
 		Details: details,
 		Messages: diag.FindingMessages{
 			Summary: i18n.Message{ID: "diag.submodule.unsaved"},
 			Cause:   i18n.Message{ID: "diag.submodule.unsaved_cause", Data: map[string]any{"Count": len(slot.Submodules)}},
-			Action:  i18n.Message{ID: "diag.submodule.unsaved_action"},
+			Action:  i18n.Message{ID: actionID},
 		},
 	}
 }
