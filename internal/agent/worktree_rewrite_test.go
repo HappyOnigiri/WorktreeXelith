@@ -19,6 +19,7 @@ func TestClassifyWorktreeAddCommand(t *testing.T) {
 	}{
 		{name: "literal Bash script", command: literalBash + "git worktree " + "add x'", decision: worktreeAddDeny, reason: denyReasonWrapped},
 		{name: "detached HEAD", command: `git worktree add --detach /tmp/x HEAD`, decision: worktreeAddRewrite, rewrite: `wx new --link /tmp/x --start-point HEAD`},
+		{name: "short detach flag", command: `git worktree add -d x`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point HEAD`},
 		{name: "no start point", command: `git worktree add ../wt`, decision: worktreeAddRewrite, rewrite: `wx new --link ../wt --start-point HEAD`},
 		{name: "branch start point", command: `git worktree add x feature`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point feature`},
 		{name: "remote start point", command: `git worktree add x origin/feature/one`, decision: worktreeAddRewrite, rewrite: `wx new --link x --start-point origin/feature/one`},

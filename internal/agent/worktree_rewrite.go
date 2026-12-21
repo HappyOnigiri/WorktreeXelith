@@ -261,7 +261,7 @@ func classifyWorktreeAddCommand(command string, location worktreeAddLocation) wo
 // worktreeAddDroppableFlags は wx new へ写すときに落としてよい git worktree add のフラグである。
 // 未知の `-*` は deny に倒し、将来の git が足したフラグを黙って落とさない。
 var worktreeAddDroppableFlags = map[string]bool{
-	"-f": true, "--force": true, "--detach": true, "--checkout": true, "--no-checkout": true,
+	"-f": true, "--force": true, "-d": true, "--detach": true, "--checkout": true, "--no-checkout": true,
 	"-q": true, "--quiet": true, "--track": true, "--no-track": true, "--guess-remote": true, "--no-guess-remote": true,
 	"--relative-paths": true, "--no-relative-paths": true,
 }
