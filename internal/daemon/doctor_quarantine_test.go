@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/config"
 	"github.com/HappyOnigiri/WorktreeX/internal/diag"
@@ -61,7 +62,7 @@ func TestQuarantinedSlotFindingsReportTheQuarantinedSlot(t *testing.T) {
 // 失敗 code も詳細ログも残っていない隔離では、無いことを原因に明示する。
 func TestQuarantinedSlotFindingReportsMissingFailureRecords(t *testing.T) {
 	t.Parallel()
-	finding := quarantinedSlotFinding(state.QuarantinedSlot{SlotID: "slot-1", Path: "/root/slot-1"})
+	finding := quarantinedSlotFinding(state.QuarantinedSlot{SlotID: "slot-1", Path: "/root/slot-1"}, time.Hour)
 	if finding.Target != "/root/slot-1" {
 		t.Fatalf("target=%q, want the slot path", finding.Target)
 	}
@@ -69,5 +70,16 @@ func TestQuarantinedSlotFindingReportsMissingFailureRecords(t *testing.T) {
 		if !strings.Contains(finding.Cause, want) {
 			t.Fatalf("cause=%q, want it to say %q", finding.Cause, want)
 		}
+	}
+}
+
+// 期限を過ぎると未保存の作業ごと消えるため、削除の対象になる時刻を保持期間から計算して示す。
+func TestQuarantinedSlotFindingReportsWhenTheSlotBecomesRemovable(t *testing.T) {
+	t.Parallel()
+	quarantinedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	finding := quarantinedSlotFinding(state.QuarantinedSlot{SlotID: "slot-1", UpdatedAt: state.FormatTime(quarantinedAt)}, 24*time.Hour)
+	want := "eligible for automatic removal from " + state.FormatTime(quarantinedAt.Add(24*time.Hour))
+	if !strings.Contains(strings.Join(finding.Details, "\n"), want) {
+		t.Fatalf("details=%v, want %q", finding.Details, want)
 	}
 }

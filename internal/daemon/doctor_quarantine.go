@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"time"
 
 	"github.com/HappyOnigiri/WorktreeX/internal/diag"
 	"github.com/HappyOnigiri/WorktreeX/internal/i18n"
@@ -9,7 +10,7 @@ import (
 )
 
 // quarantinedSlotFindings は隔離された slot を 1 件ずつ報告する。
-// 隔離した実体には自動で触らないので、報告しないと待機枠が黙って減り、
+// 隔離した実体には保持期限まで触らないので、報告しないと待機枠が黙って減り、
 // 起動が cold start へ落ちて済んでしまう分だけ失敗そのものが見えなくなる。
 func (m *Manager) quarantinedSlotFindings(ctx context.Context) []diag.Finding {
 	slots, err := m.store.QuarantinedSlots(ctx)
@@ -27,15 +28,17 @@ func (m *Manager) quarantinedSlotFindings(ctx context.Context) []diag.Finding {
 			},
 		}}
 	}
+	retention := m.Config().System.Retention.Quarantined.Duration
 	findings := make([]diag.Finding, 0, len(slots))
 	for _, slot := range slots {
-		findings = append(findings, quarantinedSlotFinding(slot))
+		findings = append(findings, quarantinedSlotFinding(slot, retention))
 	}
 	return findings
 }
 
 // quarantinedSlotFinding は隔離 1 件を、失敗 code と詳細ログの場所まで辿れる形にする。
-func quarantinedSlotFinding(slot state.QuarantinedSlot) diag.Finding {
+// 期限を過ぎると未保存の作業ごと消えるので、退避が間に合うよう削除の対象になる時刻も載せる。
+func quarantinedSlotFinding(slot state.QuarantinedSlot, retention time.Duration) diag.Finding {
 	cause, causeMessage := quarantinedSlotCause(slot)
 	lead, leadMessage := jobFailureLead(slot.FailureDetailPath)
 	details := []string{"slot " + slot.SlotID}
@@ -44,11 +47,16 @@ func quarantinedSlotFinding(slot state.QuarantinedSlot) diag.Finding {
 		details = append(details, "quarantined at "+slot.UpdatedAt)
 		detailMessages = append(detailMessages, message("diag.detail.quarantined_at", "Time", slot.UpdatedAt))
 	}
+	if quarantinedAt, err := state.ParseTime(slot.UpdatedAt); err == nil {
+		removableAt := state.FormatTime(quarantinedAt.Add(retention))
+		details = append(details, "eligible for automatic removal from "+removableAt+", once no session, restore, or job uses it")
+		detailMessages = append(detailMessages, message("diag.detail.quarantine_removable_at", "Time", removableAt))
+	}
 	return diag.Finding{
 		Check: diag.CheckQuarantinedSlots, Severity: diag.SeverityProblem,
 		Summary: "a slot is quarantined, so its worktree stays out of service",
 		Target:  slot.Path, Cause: cause, Details: details,
-		Action: lead + ", then release the quarantined capacity with wx clear; wx keeps the worktree until you do or until the quarantine retention elapses",
+		Action: lead + ", then release the quarantined capacity with wx clear; wx keeps the worktree until you do or until the quarantine retention elapses, and then deletes it together with any unsaved changes",
 		Messages: diag.FindingMessages{
 			Summary: message("diag.quarantine.slot"),
 			Cause:   causeMessage,
