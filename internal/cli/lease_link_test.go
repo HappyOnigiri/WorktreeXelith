@@ -212,3 +212,31 @@ func TestRunLeaseNewResolvesTheStartPoint(t *testing.T) {
 		t.Fatalf("methods=%v, want no lease for an unresolved start point", methods)
 	}
 }
+
+// linked worktree で起点を指定した貸出はその worktree の HEAD を使うので、main worktree の HEAD で貸し出すとは案内しない。
+func TestRunLeaseNewWithAStartPointSkipsTheLinkedWorktreeNotice(t *testing.T) {
+	client, handler, repo, _ := linkFixture(t)
+	linked := addLinkedWorktree(t, repo, "review", "second")
+	lease := func(client Client) string {
+		exit := 0
+		stderr := captureStderrForLease(t, func() {
+			captureLeaseStdout(t, func() { exit = client.RunLeaseNewFrom(context.Background(), linked, nil, nil, false) })
+		})
+		if exit != 0 {
+			t.Fatalf("exit=%d stderr=%q", exit, stderr)
+		}
+		return stderr
+	}
+	if stderr := lease(client); !strings.Contains(stderr, linked) {
+		t.Fatalf("stderr=%q, want the linked worktree notice without a start point", stderr)
+	}
+	handler.mu.Lock()
+	handler.leaseParams = nil
+	handler.mu.Unlock()
+	if stderr := lease(client.WithStartPoint("HEAD")); strings.Contains(stderr, linked) {
+		t.Fatalf("stderr=%q, want no linked worktree notice", stderr)
+	}
+	if params, want := leaseRequest(t, handler), probeGitOutput(t, linked, "rev-parse", "HEAD"); !slices.Equal(params.Commits, []string{want}) {
+		t.Fatalf("commits=%v, want %s", params.Commits, want)
+	}
+}

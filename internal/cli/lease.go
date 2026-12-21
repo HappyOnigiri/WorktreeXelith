@@ -184,8 +184,9 @@ func (c Client) RunLeaseNewFrom(ctx context.Context, cwd string, branches, commi
 		cliError(c, err)
 		return 1
 	}
+	// --start-point は cwd で解決した commit から貸し出すので、main worktree の HEAD を使うという確認は当てはまらない。
 	// --json は機械向けの経路なので確認を出さず、notice だけ stderr へ出して続行する。
-	if !c.confirmLinkedWorktreeBase(ctx, cwd, !jsonOut) {
+	if c.startPoint == nil && !c.confirmLinkedWorktreeBase(ctx, cwd, !jsonOut) {
 		fmt.Fprintln(os.Stderr, cliLocalizer(c).Localize("cli.lease_cancelled", nil))
 		return 1
 	}
