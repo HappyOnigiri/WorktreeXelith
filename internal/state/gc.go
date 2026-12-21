@@ -413,7 +413,7 @@ const quarantinedRemovable = `sl.state IN ('QUARANTINED','FAILED')
    WHERE pa.slot_id=sl.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING'))`
 
 // QuarantinedGCCandidates は保持期限を過ぎた隔離・失敗 slot を返す。
-// 期限は隔離した時刻（updated_at）から数える。使用中の session や処理が関わる行は候補にしない。
+// 期限は隔離した時刻、または隔離後に使用中の session が返却された時刻（updated_at）から数える。使用中の session や処理が関わる行は候補にしない。
 func (s *Store) QuarantinedGCCandidates(ctx context.Context, before string) ([]QuarantinedGCCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT sl.id,rt.path||'/'||sl.rel_path,COALESCE(sl.failure_code,'')
 		FROM slots sl JOIN roots rt ON rt.id=sl.root_id
