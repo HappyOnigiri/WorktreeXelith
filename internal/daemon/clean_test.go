@@ -881,6 +881,7 @@ func TestCleanKeepsSlotQuarantinedWhileSaving(t *testing.T) {
 // doctor は隔離 slot の解放手段に wx clear を案内するので、owner session が残っていても clear で消せる。
 // agent が動いている間だけは残し、待たせずに理由を返す。
 func TestCleanDeletesQuarantinedSlotWithEndedOwner(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name string
 		pid  int
