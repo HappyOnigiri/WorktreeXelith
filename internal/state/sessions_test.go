@@ -173,6 +173,11 @@ func TestReleaseExpiresSessionOwningQuarantinedSlot(t *testing.T) {
 			if err := store.SetSlotState(ctx, id, []string{"PREPARING"}, "QUARANTINED", "JOB_RETRY_EXHAUSTED"); err != nil {
 				t.Fatal(err)
 			}
+			// 保持期限を過ぎてから返却しても、直前までの作業を退避できるよう期限は返却から数え直す。
+			cutoff := FormatTime(time.Now().Add(-24 * time.Hour))
+			if _, err := store.db.ExecContext(ctx, "UPDATE slots SET updated_at=? WHERE id=?", FormatTime(time.Now().Add(-48*time.Hour)), id); err != nil {
+				t.Fatal(err)
+			}
 			job, changed, quarantineExpired, err := store.ReleaseWithOutcome(ctx, id, "workspace", id)
 			if err != nil || changed || job.ID != "" || !quarantineExpired {
 				t.Fatalf("release job=%+v changed=%v quarantineExpired=%v err=%v", job, changed, quarantineExpired, err)
@@ -184,6 +189,9 @@ func TestReleaseExpiresSessionOwningQuarantinedSlot(t *testing.T) {
 			slot, err := store.Slot(ctx, id)
 			if err != nil || slot.State != "QUARANTINED" || slot.OwnerSessionID != "" || slot.FailureCode != "JOB_RETRY_EXHAUSTED" {
 				t.Fatalf("slot=%+v err=%v", slot, err)
+			}
+			if removable, err := store.QuarantinedGCCandidates(ctx, cutoff); err != nil || len(removable) != 0 {
+				t.Fatalf("candidates right after the release=%+v err=%v, want the retention restarted", removable, err)
 			}
 			// 終端後は候補に残らず、同じ返却を繰り返してもエラーにならない。
 			// 二度目は終端する session が無いため、隔離による終端としても報告しない。

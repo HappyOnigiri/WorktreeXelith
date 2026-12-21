@@ -43,6 +43,31 @@ func TestUnsavedSubmoduleFindingsReportProtectedSlots(t *testing.T) {
 	}
 }
 
+// 隔離 slot は未保全の記録があっても保持期限後に消えるので、残り続けるとは案内せず、期限までの退避を求める。
+func TestUnsavedSubmoduleFindingWarnsAboutQuarantineRetention(t *testing.T) {
+	t.Parallel()
+	manager, store, workspaceID := cleanFixture(t)
+	ctx := context.Background()
+	slot := testSlot(t, manager, workspaceID, "quarantined", 1, "QUARANTINED")
+	if _, err := store.CreateStandby(ctx, slot, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceUnsavedSubmodules(ctx, slot.ID, "repository", []state.UnsavedSubmodule{{RepositoryID: "repository", Path: "sub/kid", Reasons: "MODIFIED"}}); err != nil {
+		t.Fatal(err)
+	}
+	findings := manager.unsavedSubmoduleFindings(ctx)
+	if len(findings) != 1 {
+		t.Fatalf("findings=%+v, want one for the quarantined slot", findings)
+	}
+	finding := findings[0]
+	if !strings.Contains(finding.Action, "before the quarantine retention elapses") || strings.Contains(finding.Action, "out of automatic reclamation") {
+		t.Fatalf("action=%q, want the retention deadline instead of a promise to keep the slot", finding.Action)
+	}
+	if finding.Messages.Action.ID != "diag.submodule.unsaved_quarantined_action" {
+		t.Fatalf("action message=%q", finding.Messages.Action.ID)
+	}
+}
+
 // `wx doctor` の検査一覧に並び、store を読めないときは未検査として扱われる。
 func TestUnsavedSubmoduleCheckIsStoreDependent(t *testing.T) {
 	t.Parallel()

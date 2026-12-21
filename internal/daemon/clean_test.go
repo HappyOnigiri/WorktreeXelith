@@ -810,3 +810,113 @@ func TestCleanReissuesTerminationAfterTimedOutRun(t *testing.T) {
 		t.Fatalf("the second run reused termination request %s instead of issuing a new one", requests[0])
 	}
 }
+
+// clear の受付後に保存が失敗して隔離された slot は、作業を保存できていないので --discard 無しでは削除しない。
+// 使用中の session を --all で止めた場合と、受付時点で返却の途中だった場合の両方を確かめる。
+func TestCleanKeepsSlotQuarantinedWhileSaving(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		all      bool
+		released bool
+	}{
+		{name: "in use when accepted", all: true},
+		{name: "releasing when accepted", released: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			manager, store, workspaceID := cleanFixture(t)
+			ctx := context.Background()
+			slot := testSlot(t, manager, workspaceID, "saving", 1, "LEASED")
+			session := state.Session{ID: "saving", WorkspaceID: workspaceID, SlotID: slot.ID, State: "ACTIVE", AgentKind: "codex", TokenHash: state.HashToken("token")}
+			if _, err := store.CreateSlotSession(ctx, slot, nil, session, ""); err != nil {
+				t.Fatal(err)
+			}
+			release := func() {
+				t.Helper()
+				if _, changed, err := store.Release(ctx, session.ID, workspaceID, slot.ID); err != nil || !changed {
+					t.Fatalf("release changed=%v err=%v", changed, err)
+				}
+			}
+			advance := func(want string) {
+				t.Helper()
+				if _, err := manager.advanceClean(ctx, "run", map[string]time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				targets, err := store.CleanTargets(ctx, "run")
+				if err != nil || targetByID(targets, slot.ID).State != want {
+					t.Fatalf("targets=%+v err=%v, want %s", targets, err, want)
+				}
+			}
+			if tt.released {
+				release()
+			}
+			beginCleanWithoutDriver(t, manager, store, tt.all, false)
+			if !tt.released {
+				advance(cleanTargetTerminating)
+				release()
+				advance(cleanTargetSaving)
+			}
+			if err := store.SetSlotState(ctx, slot.ID, []string{"DRAINING"}, "QUARANTINED", "SNAPSHOT_FAILED"); err != nil {
+				t.Fatal(err)
+			}
+			advance(cleanTargetQuarantined)
+			stored, err := store.Slot(ctx, slot.ID)
+			if err != nil || stored.State != "QUARANTINED" {
+				t.Fatalf("slot=%+v err=%v, want the unsaved worktree kept", stored, err)
+			}
+			jobs, err := store.RecoverJobs(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, job := range jobs {
+				if job.SlotID == slot.ID && job.Kind == "REMOVE" {
+					t.Fatalf("clear scheduled the removal of unsaved work: %+v", job)
+				}
+			}
+		})
+	}
+}
+
+// doctor は隔離 slot の解放手段に wx clear を案内するので、owner session が残っていても clear で消せる。
+// agent が動いている間だけは残し、待たせずに理由を返す。
+func TestCleanDeletesQuarantinedSlotWithEndedOwner(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		pid  int
+		want string
+	}{
+		{name: "ended", want: cleanTargetRemoving},
+		{name: "agent running", pid: os.Getpid(), want: cleanTargetQuarantined},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			manager, store, workspaceID := cleanFixture(t)
+			ctx := context.Background()
+			slot := testSlot(t, manager, workspaceID, "held", 1, "LEASED")
+			session := state.Session{ID: "held", WorkspaceID: workspaceID, SlotID: "held", State: "ACTIVE", AgentKind: "codex", TokenHash: state.HashToken("token")}
+			if _, err := store.CreateSlotSession(ctx, slot, nil, session, ""); err != nil {
+				t.Fatal(err)
+			}
+			if tt.pid != 0 {
+				if err := store.RegisterAgentProcess(ctx, "held", "token", tt.pid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, changed, err := store.Release(ctx, "held", workspaceID, "held"); err != nil || !changed {
+				t.Fatalf("release changed=%v err=%v", changed, err)
+			}
+			if err := store.SetSlotState(ctx, "held", []string{"DRAINING"}, "QUARANTINED", "SNAPSHOT_FAILED"); err != nil {
+				t.Fatal(err)
+			}
+			runID := beginCleanWithoutDriver(t, manager, store, false, false)
+			if _, err := manager.advanceClean(ctx, runID, map[string]time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			targets, err := store.CleanTargets(ctx, runID)
+			if err != nil || targetByID(targets, "held").State != tt.want {
+				t.Fatalf("targets=%+v err=%v, want %s", targets, err, tt.want)
+			}
+		})
+	}
+}

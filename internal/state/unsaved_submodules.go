@@ -14,10 +14,12 @@ type UnsavedSubmodule struct {
 	DetectedAt   string `json:"detected_at,omitempty"`
 }
 
-// ProtectedSlot は未保全の submodule 作業を持つために自動回収から外れた slot 1 件である。
+// ProtectedSlot は未保全の submodule 作業を持つ slot 1 件である。
+// 終了 worktree の自動回収からは外れるが、State が QUARANTINED の slot は保持期限後に作業ごと回収される。
 type ProtectedSlot struct {
 	SlotID     string
 	Path       string
+	State      string
 	Submodules []UnsavedSubmodule
 }
 
@@ -53,9 +55,9 @@ func (s *Store) UnsavedSubmoduleCount(ctx context.Context, slotID string) (int, 
 	return count, err
 }
 
-// ProtectedSlots は保護中の slot を path 順に返す。`wx doctor` が回収されない理由を説明するために使う。
+// ProtectedSlots は未保全の submodule 作業を持つ slot を path 順に返す。`wx doctor` が回収の扱いと退避の手順を説明するために使う。
 func (s *Store) ProtectedSlots(ctx context.Context) ([]ProtectedSlot, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT us.slot_id,rt.path||'/'||sl.rel_path,us.repository_id,us.path,us.reasons,us.detected_at
+	rows, err := s.db.QueryContext(ctx, `SELECT us.slot_id,rt.path||'/'||sl.rel_path,sl.state,us.repository_id,us.path,us.reasons,us.detected_at
 		FROM unsaved_submodules us JOIN slots sl ON sl.id=us.slot_id JOIN roots rt ON rt.id=sl.root_id
 		ORDER BY rt.path,sl.rel_path,us.repository_id,us.path`)
 	if err != nil {
@@ -65,16 +67,16 @@ func (s *Store) ProtectedSlots(ctx context.Context) ([]ProtectedSlot, error) {
 	var out []ProtectedSlot
 	index := map[string]int{}
 	for rows.Next() {
-		var slotID, slotPath string
+		var slotID, slotPath, slotState string
 		var entry UnsavedSubmodule
-		if err := rows.Scan(&slotID, &slotPath, &entry.RepositoryID, &entry.Path, &entry.Reasons, &entry.DetectedAt); err != nil {
+		if err := rows.Scan(&slotID, &slotPath, &slotState, &entry.RepositoryID, &entry.Path, &entry.Reasons, &entry.DetectedAt); err != nil {
 			return nil, err
 		}
 		position, seen := index[slotID]
 		if !seen {
 			position = len(out)
 			index[slotID] = position
-			out = append(out, ProtectedSlot{SlotID: slotID, Path: slotPath})
+			out = append(out, ProtectedSlot{SlotID: slotID, Path: slotPath, State: slotState})
 		}
 		out[position].Submodules = append(out[position].Submodules, entry)
 	}

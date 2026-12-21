@@ -541,3 +541,126 @@ func TestGCCandidatesIncludeExactWorkspaceCutoff(t *testing.T) {
 		t.Fatalf("GC candidates=%+v, want worktree at exact cutoff", candidates)
 	}
 }
+
+// 隔離 slot は、使用を終えた owner session が残っていても回収できる。
+// 使用中の session が残る間は、返却が owner を外すまで候補にも予約の対象にもしない。
+func TestQuarantinedRemovalDependsOnOwnerSessionState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, tt := range []struct {
+		owner, after string
+		removable    bool
+	}{
+		{owner: "STARTING", after: "STARTING"},
+		{owner: "ACTIVE", after: "ACTIVE"},
+		{owner: "UNBOUND", after: "UNBOUND"},
+		{owner: "RESTORING", after: "RESTORING"},
+		{owner: "RELEASING", after: "EXPIRED", removable: true},
+		{owner: "SNAPSHOTTING", after: "EXPIRED", removable: true},
+		{owner: "ARCHIVED", after: "ARCHIVED", removable: true},
+		{owner: "EXPIRED", after: "EXPIRED", removable: true},
+		{owner: "QUARANTINED", after: "QUARANTINED", removable: true},
+	} {
+		t.Run(tt.owner, func(t *testing.T) {
+			t.Parallel()
+			store := quarantinedOwnerFixture(t, tt.owner)
+			candidates, err := store.QuarantinedGCCandidates(ctx, FormatTime(time.Now().Add(time.Hour)))
+			if err != nil || (len(candidates) == 1) != tt.removable {
+				t.Fatalf("candidates=%+v err=%v, want removable=%v", candidates, err, tt.removable)
+			}
+			if fresh, err := store.QuarantinedGCCandidates(ctx, FormatTime(time.Now().Add(-time.Hour))); err != nil || len(fresh) != 0 {
+				t.Fatalf("candidates inside the retention window=%+v err=%v", fresh, err)
+			}
+			job, changed, err := store.ScheduleQuarantinedRemoval(ctx, "slot")
+			if err != nil || changed != tt.removable {
+				t.Fatalf("schedule job=%+v changed=%v err=%v", job, changed, err)
+			}
+			slot, err := store.Slot(ctx, "slot")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantState, wantOwner := "QUARANTINED", "session"
+			if tt.removable {
+				wantState, wantOwner = "REMOVING", ""
+			}
+			if slot.State != wantState || slot.OwnerSessionID != wantOwner {
+				t.Fatalf("slot=%+v, want state=%s owner=%q", slot, wantState, wantOwner)
+			}
+			if session, err := store.SessionByID(ctx, "session"); err != nil || session.State != tt.after {
+				t.Fatalf("session=%+v err=%v, want %s", session, err, tt.after)
+			}
+		})
+	}
+}
+
+// 候補を読んだ後に始まった処理も予約の compare-and-swap で弾き、使われている worktree を消さない。
+func TestQuarantinedRemovalWaitsForRestoreAndRunningJob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for name, start := range map[string]func(t *testing.T, store *Store){
+		"restore": func(t *testing.T, store *Store) {
+			child := Session{ID: "child", WorkspaceID: "workspace", SlotID: "child", State: "RESTORING", AgentKind: "codex", TokenHash: HashToken("child"), ParentSessionID: "session"}
+			childSlot := Slot{ID: "child", WorkspaceID: "workspace", Generation: 1, RootID: testRootID, RelPath: "workspace/child", State: "RESTORING"}
+			if _, err := store.CreateSlotSession(ctx, childSlot, nil, child, "RESTORE"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"running job": func(t *testing.T, store *Store) {
+			job, err := store.CreateJob(ctx, "SNAPSHOT", "workspace", "slot", "session")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ClaimJob(ctx, job.ID, "worker"); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store := quarantinedOwnerFixture(t, "QUARANTINED")
+			before := FormatTime(time.Now().Add(time.Hour))
+			if candidates, err := store.QuarantinedGCCandidates(ctx, before); err != nil || len(candidates) != 1 {
+				t.Fatalf("idle candidates=%+v err=%v", candidates, err)
+			}
+			start(t, store)
+			if candidates, err := store.QuarantinedGCCandidates(ctx, before); err != nil || len(candidates) != 0 {
+				t.Fatalf("candidates in use=%+v err=%v", candidates, err)
+			}
+			if _, changed, err := store.ScheduleQuarantinedRemoval(ctx, "slot"); err != nil || changed {
+				t.Fatalf("schedule in use changed=%v err=%v", changed, err)
+			}
+			if slot, err := store.Slot(ctx, "slot"); err != nil || slot.State != "QUARANTINED" || slot.OwnerSessionID != "session" {
+				t.Fatalf("slot in use=%+v err=%v", slot, err)
+			}
+		})
+	}
+}
+
+// session の終端に失敗したら slot の予約も戻し、owner だけが外れた状態を残さない。
+func TestQuarantinedRemovalRollsBackWhenOwnerCannotExpire(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := quarantinedOwnerFixture(t, "SNAPSHOTTING")
+	if _, err := store.db.Exec(`CREATE TRIGGER fail_owner_expiry BEFORE UPDATE OF state ON sessions BEGIN SELECT RAISE(ABORT,'fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := store.ScheduleQuarantinedRemoval(ctx, "slot"); err == nil || changed {
+		t.Fatalf("schedule changed=%v err=%v, want the session fault", changed, err)
+	}
+	if slot, err := store.Slot(ctx, "slot"); err != nil || slot.State != "QUARANTINED" || slot.OwnerSessionID != "session" {
+		t.Fatalf("rolled-back slot=%+v err=%v", slot, err)
+	}
+}
+
+// quarantinedOwnerFixture は指定した状態の session を owner に持つ隔離 slot を 1 件作る。
+func quarantinedOwnerFixture(t *testing.T, ownerState string) *Store {
+	t.Helper()
+	store := openTestStore(t)
+	seedWorkspace(t, store)
+	session := Session{ID: "session", WorkspaceID: "workspace", SlotID: "slot", State: ownerState, AgentKind: "codex", TokenHash: HashToken("token")}
+	slot := Slot{ID: "slot", WorkspaceID: "workspace", Generation: 1, RootID: testRootID, RelPath: "workspace/slot", State: "QUARANTINED"}
+	if _, err := store.CreateSlotSession(context.Background(), slot, nil, session, ""); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}

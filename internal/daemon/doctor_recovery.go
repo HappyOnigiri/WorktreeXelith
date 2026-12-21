@@ -255,7 +255,7 @@ func missingArtifactFindings(missing []missingArtifact) []diag.Finding {
 			Check: diag.CheckArtifactOwnership, Severity: diag.SeverityProblem,
 			Summary: "a slot directory that still holds work is missing", Target: item.Path,
 			Cause:  fmt.Sprintf("slot %s is %s, so wx still needs its directory, but the directory does not exist", item.SlotID, item.State),
-			Action: "restore the directory from your own backup if you need its unsaved work; wx cannot recreate it, and the slot stays quarantined until you remove it with wx clear",
+			Action: "restore the directory from your own backup if you need its unsaved work; wx cannot recreate it, and the slot stays quarantined until you remove it with wx clear or its quarantine retention elapses",
 			Messages: diag.FindingMessages{
 				Summary: message("diag.ownership.working_slot_missing"),
 				Cause:   message("diag.ownership.working_slot_missing_cause", "SlotID", item.SlotID, "State", item.State),
@@ -456,7 +456,7 @@ func recoveryFailureFinding(failure state.RecoveryFailure) diag.Finding {
 // 隔離済みの slot は session が終端しており、再終了しても snapshot を作り直さないため、手動退避だけを案内する。
 func snapshotFailureAction(slotState, lead string, leadMessage i18n.Message) (string, i18n.Message) {
 	if slotState == "QUARANTINED" {
-		return "copy anything you need out of the slot directory yourself; wx cannot retry the snapshot for a quarantined slot, and the slot stays until you remove it with wx clear",
+		return "copy anything you need out of the slot directory yourself; wx cannot retry the snapshot for a quarantined slot, and wx deletes the slot when you run wx clear or when its quarantine retention elapses",
 			message("diag.action.snapshot_quarantined")
 	}
 	return lead + ", correct what it reports and leave the slot alone; wx recreates the snapshot job while the slot is still returning, and you can copy anything you need out of the slot directory first",

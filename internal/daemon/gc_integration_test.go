@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,4 +154,158 @@ func TestGCRemovesRegisteredQuarantineWithoutCachedIdentity(t *testing.T) {
 	if _, err := os.Stat(slotRoot); !os.IsNotExist(err) {
 		t.Fatalf("quarantined worktree still exists: %v", err)
 	}
+}
+
+// recovery ref の欠損で隔離した slot は、owner session を持ったまま保持期限後の GC で消える。
+// session と snapshot の記録は残り、利用者が選んだ破棄コマンドで workspace を解除できる。
+func TestGCReclaimsMissingRecoveryRefSlotAndKeepsDiscardCommandsWorking(t *testing.T) {
+	t.Parallel()
+	requireDaemonIntegration(t)
+	for name, discard := range map[string]func(ctx context.Context, f forgetFixture) error{
+		"discard-recovery then forget": func(ctx context.Context, f forgetFixture) error {
+			result, err := f.manager.DiscardRecovery(ctx, f.repository, false)
+			if err != nil {
+				return err
+			}
+			if result.Discarded != 1 || result.Targets[0].SlotState != "ARCHIVED" {
+				return fmt.Errorf("discard result=%+v", result)
+			}
+			_, err = f.manager.Forget(ctx, f.repository, false)
+			return err
+		},
+		"forget --discard-recovery": func(ctx context.Context, f forgetFixture) error {
+			_, err := f.manager.Forget(ctx, f.repository, true)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newForgetFixture(t)
+			ctx := context.Background()
+			slot := f.quarantineMissingRef(ctx, t)
+
+			// 期限内は残す。
+			if _, err := f.manager.GC(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			if kept, err := f.store.Slot(ctx, slot.ID); err != nil || kept.State != "QUARANTINED" {
+				t.Fatalf("slot inside the retention window=%+v err=%v", kept, err)
+			}
+			if _, err := os.Stat(slot.Path); err != nil {
+				t.Fatalf("worktree inside the retention window: %v", err)
+			}
+
+			f.expireQuarantine(ctx, t, slot.ID)
+			if _, err := f.manager.GC(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			f.runRemoval(ctx, t, slot.ID)
+			if removed, err := f.store.Slot(ctx, slot.ID); err != nil || removed.State != "ARCHIVED" {
+				t.Fatalf("slot after the retention window=%+v err=%v", removed, err)
+			}
+			if _, err := os.Stat(slot.Path); !os.IsNotExist(err) {
+				t.Fatalf("quarantined worktree still exists: %v", err)
+			}
+			if session, err := f.store.SessionByID(ctx, "session"); err != nil || session.State != "QUARANTINED" {
+				t.Fatalf("session after the removal=%+v err=%v", session, err)
+			}
+			if err := discard(ctx, f); err != nil {
+				t.Fatalf("%s after the removal: %v", name, err)
+			}
+			if _, err := f.store.WorkspaceByRoot(ctx, f.repository); err == nil {
+				t.Fatal("workspace is still registered after forget")
+			}
+		})
+	}
+}
+
+// 保持期限を過ぎても、復元が進行中か agent が動いている隔離 slot は残す。
+func TestGCKeepsExpiredQuarantineInUse(t *testing.T) {
+	t.Parallel()
+	requireDaemonIntegration(t)
+	ctx := context.Background()
+	for name, use := range map[string]func(t *testing.T, f forgetFixture){
+		"restore": func(t *testing.T, f forgetFixture) {
+			child := testSlot(t, f.manager, string(f.workspace.ID), "child", 1, "RESTORING")
+			session := state.Session{ID: "child", WorkspaceID: child.WorkspaceID, SlotID: child.ID, State: "RESTORING", AgentKind: "codex", TokenHash: state.HashToken("child"), ParentSessionID: "session"}
+			job, err := f.store.CreateSlotSession(ctx, child, nil, session, "RESTORE")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.ClaimJob(ctx, job.ID, "worker"); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"agent": func(t *testing.T, f forgetFixture) {
+			if _, err := f.raw.ExecContext(ctx, `UPDATE sessions SET agent_pid=?,released_at=? WHERE id='session'`, os.Getpid(), state.FormatTime(time.Now())); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newForgetFixture(t)
+			slot := f.quarantineMissingRef(ctx, t)
+			use(t, f)
+			f.expireQuarantine(ctx, t, slot.ID)
+			if _, err := f.manager.GC(ctx, false); err != nil {
+				t.Fatal(err)
+			}
+			if kept, err := f.store.Slot(ctx, slot.ID); err != nil || kept.State != "QUARANTINED" {
+				t.Fatalf("slot in use=%+v err=%v", kept, err)
+			}
+			if _, err := os.Stat(slot.Path); err != nil {
+				t.Fatalf("worktree in use: %v", err)
+			}
+		})
+	}
+}
+
+// quarantineMissingRef は保存済みの返却から recovery ref を失わせ、owner の残る隔離 slot を作る。
+func (f forgetFixture) quarantineMissingRef(ctx context.Context, t *testing.T) state.Slot {
+	t.Helper()
+	recovery := f.seedRecovery(ctx, t)
+	gitRun(t, f.repository, "update-ref", "-d", "refs/wx/recovery/head")
+	if err := f.store.QuarantineMissingRecoveryRef(ctx, "refs/wx/recovery/head"); err != nil {
+		t.Fatal(err)
+	}
+	slot, err := f.store.Slot(ctx, recovery.slot.ID)
+	if err != nil || slot.State != "QUARANTINED" || slot.OwnerSessionID != "session" {
+		t.Fatalf("quarantined slot=%+v err=%v", slot, err)
+	}
+	return slot
+}
+
+func (f forgetFixture) expireQuarantine(ctx context.Context, t *testing.T, slotID string) {
+	t.Helper()
+	at := time.Now().Add(-f.manager.Config().System.Retention.Quarantined.Duration - time.Minute)
+	if _, err := f.raw.ExecContext(ctx, `UPDATE slots SET updated_at=? WHERE id=?`, state.FormatTime(at), slotID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runRemoval は GC が予約した REMOVE job を、worker の代わりに実行して完了させる。
+func (f forgetFixture) runRemoval(ctx context.Context, t *testing.T, slotID string) {
+	t.Helper()
+	jobs, err := f.store.RecoverJobs(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range jobs {
+		if job.Kind != "REMOVE" || job.SlotID != slotID {
+			continue
+		}
+		claimed, err := f.store.ClaimJob(ctx, job.ID, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.manager.runRecoveredJob(ctx, claimed); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.FinishJob(ctx, claimed.ID, "test", nil); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Fatalf("GC did not schedule a removal for %s: jobs=%+v", slotID, jobs)
 }

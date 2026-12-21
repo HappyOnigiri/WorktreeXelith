@@ -254,7 +254,7 @@ type Pool struct {
 type Retention struct {
 	HotStandby    Duration `yaml:"hot_standby,omitempty"`
 	EndedWorktree Duration `yaml:"ended_worktree,omitempty"`
-	// Quarantined は隔離slotの実体をGCが削除するまでの保持期間。
+	// Quarantined は隔離slotの実体を、未保存の作業も含めてGCが削除するまでの保持期間。
 	// LEASEDから隔離へ落ちたslotを調査前に消さないよう、ended_worktreeより長く取る。
 	Quarantined             Duration `yaml:"quarantined,omitempty"`
 	RecoverySnapshot        Duration `yaml:"recovery_snapshot,omitempty"`

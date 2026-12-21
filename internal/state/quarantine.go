@@ -28,7 +28,7 @@ func (s *Store) SlotArtifacts(ctx context.Context) ([]SlotArtifact, error) {
 type QuarantinedSlot struct{ SlotID, Path, FailureCode, FailureDetailPath, UpdatedAt string }
 
 // QuarantinedSlots は隔離された slot を古い順に返す。
-// 隔離は自動では解けず retention まで枠を占めるため、診断は state だけを見て件数を数える。
+// 隔離は自動では解けず、retention を過ぎて GC が worktree を削除するまで枠を占めるため、診断は state だけを見て件数を数える。
 func (s *Store) QuarantinedSlots(ctx context.Context) ([]QuarantinedSlot, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT sl.id,rt.path||'/'||sl.rel_path,COALESCE(sl.failure_code,''),COALESCE(sl.failure_detail_path,''),sl.updated_at
 		FROM slots sl JOIN roots rt ON rt.id=sl.root_id

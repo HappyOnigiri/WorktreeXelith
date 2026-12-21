@@ -281,6 +281,15 @@ func (m *Manager) scheduleQuarantinedRemovals(ctx context.Context, candidates []
 	progress := newGCProgress()
 	for _, candidate := range candidates {
 		target := "quarantined worktree " + candidate.SlotID
+		pid, err := m.slotAgentProcess(ctx, candidate.SlotID)
+		if err != nil {
+			progress.addFailed(target, "agent process records could not be read", err)
+			continue
+		}
+		if pid != 0 {
+			progress.addPending(target, fmt.Sprintf("agent process %d is still active", pid), nil)
+			continue
+		}
 		job, changed, err := m.store.ScheduleQuarantinedRemoval(ctx, candidate.SlotID)
 		if err != nil {
 			m.log.Error("quarantined worktree removal scheduling failed", "slot_id", candidate.SlotID, "failure_code", candidate.FailureCode, "error", err)
@@ -295,6 +304,21 @@ func (m *Manager) scheduleQuarantinedRemovals(ctx context.Context, candidates []
 		progress.Scheduled++
 	}
 	return progress
+}
+
+// slotAgentProcess は slot を使った agent のうち、まだ動いているものの PID を返す。無ければ 0 を返す。
+// 返却を終えた session は新しい agent を登録できないため、確認から削除の予約までの間に対象が増えることはない。
+func (m *Manager) slotAgentProcess(ctx context.Context, slotID string) (int, error) {
+	sessions, err := m.store.SlotAgentSessions(ctx, slotID)
+	if err != nil {
+		return 0, err
+	}
+	for _, session := range sessions {
+		if agentProcessActiveAt(session.AgentPID, session.ReleasedAt) {
+			return session.AgentPID, nil
+		}
+	}
+	return 0, nil
 }
 
 func (m *Manager) scheduleRemovalCandidate(ctx context.Context, slotID, path, sessionID, logMessage string) gcProgress {

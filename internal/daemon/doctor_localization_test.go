@@ -90,8 +90,8 @@ func localizableDoctorFindings() []diag.Finding {
 	findings = append(findings, quarantinedSlotFinding(state.QuarantinedSlot{
 		SlotID: "slot-1", Path: "/root/slot-1", FailureCode: "UPDATE_FAILED",
 		FailureDetailPath: "/logs/slot-1.log", UpdatedAt: "2024-01-01T00:00:00Z",
-	}))
-	findings = append(findings, quarantinedSlotFinding(state.QuarantinedSlot{SlotID: "slot-2", Path: "/root/slot-2"}))
+	}, 24*time.Hour))
+	findings = append(findings, quarantinedSlotFinding(state.QuarantinedSlot{SlotID: "slot-2", Path: "/root/slot-2"}, 24*time.Hour))
 	return findings
 }
 

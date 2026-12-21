@@ -400,12 +400,24 @@ func (s *Store) endedWorktreeCandidates(ctx context.Context, floor string, befor
 // QuarantinedGCCandidate は retention を過ぎた隔離 slot の削除候補である。
 type QuarantinedGCCandidate struct{ SlotID, Path, FailureCode string }
 
+// quarantinedRemovable は、隔離・失敗 slot の worktree を誰も使っていないことを表す SQL 条件である。slots の別名は sl とする。
+// 候補抽出と削除予約が同じ条件を使い、抽出後に始まった処理も予約の compare-and-swap で弾く。
+// 隔離 slot は DRAINING へ戻らず返却が進まないので、使用を終えた owner session が残っていても回収する。
+// 使用中の session（STARTING・ACTIVE・UNBOUND・RESTORING）は返却が owner を外すまで待つ。
+// commentlint:allow-long -- owner の残る隔離 slot を回収してよい条件と、待つ条件を 1 か所に残す
+const quarantinedRemovable = `sl.state IN ('QUARANTINED','FAILED')
+ AND (sl.owner_session_id IS NULL OR (sl.state='QUARANTINED' AND EXISTS (SELECT 1 FROM sessions ow WHERE ow.id=sl.owner_session_id
+   AND ow.state IN ('RELEASING','SNAPSHOTTING','ARCHIVED','EXPIRED','QUARANTINED'))))
+ AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.slot_id=sl.id AND j.state='RUNNING')
+ AND NOT EXISTS (SELECT 1 FROM sessions pa JOIN sessions child ON child.parent_session_id=pa.id JOIN jobs j ON j.session_id=child.id
+   WHERE pa.slot_id=sl.id AND j.kind='RESTORE' AND j.state IN ('PENDING','RUNNING'))`
+
 // QuarantinedGCCandidates は保持期限を過ぎた隔離・失敗 slot を返す。
-// owner や実行中 job が残る行は処理が終わるまで候補にしない。
+// 期限は隔離した時刻、または隔離後に使用中の session が返却された時刻（updated_at）から数える。使用中の session や処理が関わる行は候補にしない。
 func (s *Store) QuarantinedGCCandidates(ctx context.Context, before string) ([]QuarantinedGCCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT sl.id,rt.path||'/'||sl.rel_path,COALESCE(sl.failure_code,'')
 		FROM slots sl JOIN roots rt ON rt.id=sl.root_id
-		WHERE sl.state IN ('QUARANTINED','FAILED') AND sl.owner_session_id IS NULL AND sl.updated_at<=? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.slot_id=sl.id AND j.state='RUNNING') ORDER BY sl.id`, before)
+		WHERE sl.updated_at<=? AND `+quarantinedRemovable+` ORDER BY sl.id`, before)
 	if err != nil {
 		return nil, err
 	}
@@ -421,8 +433,28 @@ func (s *Store) QuarantinedGCCandidates(ctx context.Context, before string) ([]Q
 	return out, rows.Err()
 }
 
+// SlotAgentSessions は slot を使った session のうち、agent process を登録したものを返す。
+// プロセスの生存は DB から分からないため、呼び出し側が削除を予約する前に確かめる。
+func (s *Store) SlotAgentSessions(ctx context.Context, slotID string) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,agent_pid,COALESCE(released_at,'') FROM sessions WHERE slot_id=? AND COALESCE(agent_pid,0)>0 ORDER BY id`, slotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		var session Session
+		if err := rows.Scan(&session.ID, &session.AgentPID, &session.ReleasedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, session)
+	}
+	return out, rows.Err()
+}
+
 // ScheduleQuarantinedRemoval は隔離 slot を REMOVING へ移し、REMOVE job を予約する。
-// 過去の待機 job は取り消し、DB 登録範囲の回収を再試行する。
+// 過去の待機 job は取り消し、返却の途中で止まった owner session は保存する実体が無くなるので EXPIRED に終端させる。
+// それ以外の session と snapshot の記録は変えない。
 func (s *Store) ScheduleQuarantinedRemoval(ctx context.Context, slotID string) (Job, bool, error) {
 	job, err := newJob("REMOVE", "", slotID, "")
 	if err != nil {
@@ -435,25 +467,44 @@ func (s *Store) ScheduleQuarantinedRemoval(ctx context.Context, slotID string) (
 		return Job{}, false, err
 	}
 	defer tx.Rollback()
-	var workspaceID string
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(workspace_id,'') FROM slots WHERE id=?`, slotID).Scan(&workspaceID); err != nil {
+	var ownerID string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(workspace_id,''),COALESCE(owner_session_id,'') FROM slots WHERE id=?`, slotID).Scan(&job.WorkspaceID, &ownerID); err != nil {
 		return Job{}, false, err
 	}
-	job.WorkspaceID = workspaceID
-	res, err := tx.ExecContext(ctx, `UPDATE slots SET state='REMOVING',updated_at=? WHERE id=? AND owner_session_id IS NULL AND state IN ('QUARANTINED','FAILED') AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.slot_id=slots.id AND j.state='RUNNING')`, now(), slotID)
+	t := now()
+	res, err := tx.ExecContext(ctx, `UPDATE slots AS sl SET state='REMOVING',owner_session_id=NULL,updated_at=? WHERE sl.id=? AND `+quarantinedRemovable, t, slotID)
 	if err != nil {
 		return Job{}, false, err
 	}
 	if changed, _ := res.RowsAffected(); changed == 0 {
 		return Job{}, false, nil
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state='FAILED',finished_at=?,error_code='SUPERSEDED_BY_REMOVAL' WHERE slot_id=? AND state='PENDING'`, now(), slotID); err != nil {
+	if err := expireInterruptedReleaseTx(ctx, tx, ownerID, slotID, t); err != nil {
+		return Job{}, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE jobs SET state='FAILED',finished_at=?,error_code='SUPERSEDED_BY_REMOVAL' WHERE slot_id=? AND state='PENDING'`, t, slotID); err != nil {
 		return Job{}, false, err
 	}
 	if err := insertJob(ctx, tx, job); err != nil {
 		return Job{}, false, err
 	}
 	return job, true, tx.Commit()
+}
+
+// expireInterruptedReleaseTx は隔離で返却が止まった session を終端させ、終端したことを記録する。
+// RELEASING・SNAPSHOTTING のまま残すと、wx forget が使用中として断り続け、この session からの復元も保存の完了を待ち続ける。
+func expireInterruptedReleaseTx(ctx context.Context, tx *sql.Tx, sessionID, slotID, at string) error {
+	res, err := tx.ExecContext(ctx, `UPDATE sessions SET state='EXPIRED',pending_agent_session_id=NULL,released_at=COALESCE(released_at,?),archived_at=COALESCE(archived_at,?),expires_at=?
+		WHERE id=? AND state IN ('RELEASING','SNAPSHOTTING')`, at, at, at, sessionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO events(time,level,kind,workspace_id,slot_id,session_id,message) SELECT ?,'warn','session_expired',workspace_id,id,?,? FROM slots WHERE id=?`,
+		at, sessionID, "release interrupted by quarantine; worktree scheduled for removal", slotID)
+	return err
 }
 
 func (s *Store) MarkSlotArchived(ctx context.Context, id string) error {

@@ -119,6 +119,7 @@ jobはsessionを持たないため待機用準備の実行枠で走り、利用�
 `Manager.driveClean`はbackgroundで既存ジョブを監視し、workerを占有したまま別ジョブを待たない。
 削除は通常の`Release`→`SNAPSHOT`→`ScheduleRemoval`→`REMOVE`へ載せる。
 隔離slotはmodeによらず`ScheduleQuarantinedRemoval`へ載せる。
+ただし受付後に隔離された貸出のslotは、待っていた保存が失敗した可能性があるため、`--discard`無しでは削除せず隔離として閉じる。
 `--discard`は保存を省略して削除を予約し、modeに永続化して再起動後も維持する。
 使用中のdetached lease（`wx new`）も、返却と同じtransactionでSNAPSHOTを積まずREMOVEへ載せ、保存待ちを経ずに削除待ちへ進める。
 実行中runへ合流できるのは、modeと対象範囲がどちらも同じ再実行だけとする。
@@ -148,6 +149,9 @@ run実行中は`assertNoActiveClean`が貸出・復元・待機用作成の書�
 利用者が明示した破棄（`--discard`・`--discard-recovery`）は`ScheduleDiscardRemoval`を通るので、自動と明示の境界は予約経路の違いとして残る。
 
 GCの候補選択と削除の入口は[`internal/daemon/gc.go`](../internal/daemon/gc.go)で、隔離slotも通常の`REMOVE`で登録範囲を回収する。
+隔離slotの回収は所有sessionの有無を条件にしない。隔離すると返却が進まずownerが残ることがあり、待つと枠とディスクが無期限に塞がるためである。
+待つのは、使用中のsession・動いているagent・実行中のjob・そのslotのsessionを元にした復元がある間だけとする。
+保存の途中で隔離したsession（`RELEASING`・`SNAPSHOTTING`）は、回収と同じtransactionで`EXPIRED`に終端させる。残すと`wx forget`と、そこからの復元が終わらない保存を待ち続ける。
 登録だけを根拠に隔離slotを回収することは[`TestGCRemovesRegisteredQuarantineWithoutCachedIdentity`](../internal/daemon/gc_integration_test.go)が固定している。
 
 ### forgetが自分で消すもの
@@ -187,19 +191,21 @@ clientとagentの両プロセスが死んだsessionは返却する。
 
 保存の失敗で隔離するのは、所有権検証に落ちたものと、worktreeやarchiveへ書き始めた後に落ちたものだけとする。
 rule解決や設定の読み出しのように書込み前で副作用の無い失敗はjobを`FAILED`にするだけで、slotは`SNAPSHOTTING`のまま残す。
-原因を直せば次の一巡の`EnsureRecoveryJobs`が保存を作り直して終わるので、手動の出口しか持たない隔離へ倒さない。
+原因を直せば次の一巡の`EnsureRecoveryJobs`が保存を作り直して終わるので、保存を再試行できず保持期限後に作業ごと削除される隔離へ倒さない。
 待つ間の理由は`wx doctor`がjobの記録から出す。
 
 隔離slotを持つsessionは`DRAINING`へ進めず、`EXPIRED`で終端させslotのownerだけを外す。
 slotは`QUARANTINED`のままworktree・snapshotを保持し、同じ返却の失敗が繰り返されるのを防ぐ。
+worktreeの保持期限はこの返却から数え直す。直前まで続いた作業を、退避する間もなく消さないためである。
 この扱いは`Release`の全経路に適用する。
 
 ### recovery refを失ったworkspace
 
 記録したrecovery refがソースリポジトリに無いとき（リポジトリを消して同じpathに作り直した場合）は、`QuarantineMissingRecoveryRef`がsnapshot・session・slotを隔離する。
-GCもreconcileも隔離したsnapshotを自動では捨てず、出口は`wx discard-recovery <workspace-path>`と`wx forget --discard-recovery`の2つだけとする。
+slotのworktreeは他の隔離と同じく`retention.quarantined`の経過後にGCが削除し、slotは`ARCHIVED`になる。
+GCもreconcileも隔離したsnapshotとsessionの記録は自動では捨てず、出口は`wx discard-recovery <workspace-path>`と`wx forget --discard-recovery`の2つだけとする。
 登録を残したまま隔離だけを解消する用途があるので、`wx discard-recovery`は`wx forget`に統合せず残す。
-refが無いsnapshotからは復元できないため`Manager.DiscardRecovery`で失う復元手段は無いが、slotのworktreeにある未保存の作業は消えるので、`--dry-run`で対象とpathを出せるようにしている。
+refが無いsnapshotからは復元できないため`Manager.DiscardRecovery`で失う復元手段は無いが、回収前のslotではworktreeにある未保存の作業も消えるので、`--dry-run`で対象とpathを出せるようにしている。
 隔離するとref照合の期待一覧（`sn.status='ARCHIVED'`だけを見る）から外れて他のfindingが消えるため、行き止まり自体は`Manager.quarantinedRecoveryFindings`がworkspace単位のproblemとして報告する。
 復旧snapshotを作らない返却は`Store.ReleaseWithOutcome`で区別してWarnへ記録する（clientはRelease応答を読まない）。
 

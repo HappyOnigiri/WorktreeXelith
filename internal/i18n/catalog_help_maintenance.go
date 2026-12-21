@@ -102,13 +102,15 @@ cold start を計測します。これらは通常の GC で回収され、そ�
 	"help.command.gc": {
 		EN: `Usage: wx gc [--dry-run]
 
-Run retention cleanup without deleting unarchived workspace data.
+Run retention cleanup without deleting unarchived workspace data, except in
+quarantined worktrees: once retention.quarantined has passed they are deleted
+together with any unsaved changes.
 
 Options:
   --dry-run  report candidates without removing them`,
 		JA: `使い方: wx gc [--dry-run]
 
-未アーカイブの workspace データを削除せず保持期間の整理を実行します。
+未アーカイブの workspace データを削除せず保持期間の整理を実行します。ただし隔離された worktree は、retention.quarantined を過ぎると未保存の変更ごと削除します。
 
 オプション:
   --dry-run  削除せず候補を報告`,
@@ -177,7 +179,9 @@ ones that stopped; nothing is killed.
 Quarantined slots are deleted in every mode, without waiting out
 retention.quarantined. Database registration authorizes deletion, including slots with
 missing identity records or changed markers, locks, and HEAD. Unregistered
-directories are left alone unless --unmanaged is given. With --discard,
+directories are left alone unless --unmanaged is given. A session slot that is
+quarantined while the clear runs is kept, because its work may not be saved;
+run wx clear again to delete it. With --discard,
 unfinished work is deleted without requiring a successful snapshot. Sessions in
 use still require --all.
 
@@ -222,7 +226,7 @@ workspace path を省略すると登録済みの全 workspace が対象です。
 
 --all なしでは使用中の session を残します。--all では session に停止を求め、各 session を最大30秒待って、停止したものだけを削除します。強制終了はしません。
 
-隔離された slot は全モードで retention.quarantined を待たずに削除します。database の登録が削除を認可するため、identity record、marker、lock、HEAD が変わった slot や欠落した slot も対象です。未登録の directory は --unmanaged を指定しない限り残します。--discard では snapshot 成功を待たず未完了の作業を削除します。使用中 session には引き続き --all が必要です。
+隔離された slot は全モードで retention.quarantined を待たずに削除します。database の登録が削除を認可するため、identity record、marker、lock、HEAD が変わった slot や欠落した slot も対象です。未登録の directory は --unmanaged を指定しない限り残します。clear の実行中に隔離された session の slot は、作業を保存できていない可能性があるため残します。削除するには wx clear を再実行してください。--discard では snapshot 成功を待たず未完了の作業を削除します。使用中 session には引き続き --all が必要です。
 
 --unmanaged は database が説明する実体ではなく、説明しない実体を削除します。対象は wx の予約 namespace 配下の未登録 slot directory と、workspace snapshot 置き場の未登録 archive（保存中の一時ファイルを含む）です。保存の最中に実行すると、その未保存の作業を失います。--all・--standby・--discard とは併用できません。元 repository 側の worktree 登録には触れないため、気になる場合はそちらで git worktree prune を実行してください。
 
