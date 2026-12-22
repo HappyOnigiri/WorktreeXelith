@@ -174,6 +174,49 @@ trust_level = "trusted"
 		})
 	}
 
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "effort.config.toml"), `model_reasoning_effort = "max"`)
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "with-projects.config.toml"), `[projects."/workspace/source"]
+trust_level = "untrusted"
+`)
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "broken.config.toml"), `model_reasoning_effort =`)
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "with-sandbox.config.toml"), "model = \"gpt-6-luna\"\nsandbox_mode = \"read-only\"\n")
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "non-string.config.toml"), `model_reasoning_effort = 1`)
+	for _, args := range [][]string{{"--profile", "effort"}, {"--profile=effort"}, {"-p=effort"}, {"-peffort"}} {
+		want := append([]string{"-c", override}, args...)
+		if got := codexTrustArgs("codex", "", lease, args); !reflect.DeepEqual(got, want) {
+			t.Fatalf("effort-only profile argv=%v, want %v", got, want)
+		}
+	}
+	t.Run("relative Codex home", func(t *testing.T) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relative, err := filepath.Rel(cwd, filepath.Join(home, ".codex"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", relative)
+		args := []string{"--profile", "effort"}
+		if got := codexTrustArgs("codex", "", lease, args); !reflect.DeepEqual(got, args) {
+			t.Fatalf("argv=%v, want unchanged %v", got, args)
+		}
+	})
+	for _, args := range [][]string{
+		{"--profile", "with-projects"},
+		{"--profile", "with-sandbox"},
+		{"--profile", "non-string"},
+		{"--profile", "broken"},
+		{"--profile", "../.codex/effort"},
+		{"--profile="},
+		{"--profile"},
+		{"--profile", "effort", "-c", "projects={}"},
+	} {
+		if got := codexTrustArgs("codex", "", lease, args); !reflect.DeepEqual(got, args) {
+			t.Fatalf("explicit or unreadable trust argv=%v, want unchanged %v", got, args)
+		}
+	}
+
 	if got := codexTrustArgs("codex", "", lease, []string{"--", `-c projects={}`}); len(got) != 4 || got[0] != "-c" {
 		t.Fatalf("prompt arguments incorrectly controlled override: %v", got)
 	}
@@ -203,6 +246,7 @@ func TestLaunchPassesCodexTrustOverrideWithRepositoryDirs(t *testing.T) {
 	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "config.toml"), `[projects."/source/multi"]
 trust_level = "trusted"
 `)
+	writeCodexTrustConfig(t, filepath.Join(home, ".codex", "effort.config.toml"), `model_reasoning_effort = "max"`)
 	record := filepath.Join(t.TempDir(), "launch-record")
 	eventLog := filepath.Join(t.TempDir(), "launch-events")
 	t.Setenv("WX_TEST_LAUNCH_RECORD", record)
@@ -214,14 +258,14 @@ trust_level = "trusted"
 	client, stop := serveResumeLaunchRPCWithConfig(t, &resumeLaunchHandler{lease: lease, eventLog: eventLog}, config.Defaults())
 	defer stop()
 
-	if exit, relaunch := client.launch(context.Background(), launchPlan{agent: "codex", args: []string{"--model", "gpt-6-luna", "--config", `model_reasoning_effort="max"`}, cwd: root}); exit != 0 || relaunch != nil {
+	if exit, relaunch := client.launch(context.Background(), launchPlan{agent: "codex", args: []string{"--model", "gpt-6-luna", "--profile", "effort"}, cwd: root}); exit != 0 || relaunch != nil {
 		t.Fatalf("exit=%d relaunch=%v", exit, relaunch)
 	}
 	override, ok := codexTrustInlineOverride(lease.SourceWorkspace, lease.Path)
 	if !ok {
 		t.Fatal("failed to construct expected override")
 	}
-	want := strings.Join([]string{"--no-daemon", "-c", override, "--add-dir", filepath.Join(root, "server"), "--add-dir", filepath.Join(root, "web"), "--model", "gpt-6-luna", "--config", `model_reasoning_effort="max"`}, " ")
+	want := strings.Join([]string{"--no-daemon", "-c", override, "--add-dir", filepath.Join(root, "server"), "--add-dir", filepath.Join(root, "web"), "--model", "gpt-6-luna", "--profile", "effort"}, " ")
 	if got := readLaunchRecord(t, record)["args"]; got != want {
 		t.Fatalf("args=%q, want %q", got, want)
 	}
