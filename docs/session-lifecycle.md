@@ -28,7 +28,8 @@
    起動位置は`leasePath`が決めるslot側の起点（単一repositoryならslot内のworktree、それ以外はworkspace root）で、sourceのサブディレクトリから起動しても同じ位置になる。
    呼び出し時のcwdは`WX_SOURCE_CWD`にだけ入るので、同じ相対位置で実行したいコマンドは自分でcdする。
    multi-repository workspace の Codex 起動だけは、source workspace の明示的な `trusted` 設定を確認できた場合に限り、source と ephemeral lease root の trust をプロセス限定の `-c` override で継承する。
-   設定を読めない、判定できない、または利用者が `--profile` / `-c` で trust を指定した場合は trust override を追加せず、Codex 本来の確認へ戻す。
+   設定を読めない、判定できない、または利用者が `--profile` / `-c` で trust に関わりうる指定をした場合は trust override を追加せず、Codex 本来の確認へ戻す。
+   `--profile` で指定した Profile V2 がモデル・推論強度だけを設定する場合は trust を継承し、他の設定を含む場合や読めない場合は継承しない。
    slot の path は設定ファイルへ書き込まない。
    Codex は trust 継承の成否に関係なく、既定で共有 daemon を使わずに起動する。
    `agent.codex_no_daemon: false` を指定した workspace では Codex 自身の daemon 利用方針に戻す。

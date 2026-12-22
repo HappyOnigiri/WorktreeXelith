@@ -65,12 +65,8 @@ func codexSourceWorkspaceTrusted(sourceWorkspace string) bool {
 	if !ok {
 		return false
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > codexTrustConfigMaxSize {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) > codexTrustConfigMaxSize {
+	data, ok := readCodexTrustConfig(path)
+	if !ok {
 		return false
 	}
 	var cfg codexTrustConfig
@@ -79,6 +75,51 @@ func codexSourceWorkspaceTrusted(sourceWorkspace string) bool {
 	}
 	project, ok := cfg.Projects[sourceWorkspace]
 	return ok && project.TrustLevel == "trusted"
+}
+
+// readCodexTrustConfig は通常ファイルかつ上限内の設定だけを読む。
+func readCodexTrustConfig(path string) ([]byte, bool) {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > codexTrustConfigMaxSize {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	return data, err == nil && len(data) <= codexTrustConfigMaxSize
+}
+
+// codexProfileControlsTrust はモデル・推論強度だけの Profile V2 を trust 継承の対象にする。
+// 読めないプロファイルや他の設定を含むものは trust に関わりうるとみなし、利用者の指定を優先する。
+func codexProfileControlsTrust(name string) bool {
+	// 相対 CODEX_HOME は lease root で異なる設定を指す可能性がある。
+	if home := os.Getenv("CODEX_HOME"); home != "" && !filepath.IsAbs(home) {
+		return true
+	}
+	if name == "" || strings.IndexFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	}) >= 0 {
+		return true
+	}
+	configPath, ok := codexConfigPath()
+	if !ok {
+		return true
+	}
+	data, ok := readCodexTrustConfig(filepath.Join(filepath.Dir(configPath), name+".config.toml"))
+	if !ok {
+		return true
+	}
+	var profile map[string]any
+	if _, err := toml.Decode(string(data), &profile); err != nil {
+		return true
+	}
+	for key, value := range profile {
+		if key != "model" && key != "model_reasoning_effort" {
+			return true
+		}
+		if _, ok := value.(string); !ok {
+			return true
+		}
+	}
+	return false
 }
 
 func codexConfigPath() (string, bool) {
@@ -176,7 +217,7 @@ func codexTOMLBasicString(value string) (string, bool) {
 	return builder.String(), true
 }
 
-// codexArgsControlTrust は利用者の profile または projects 設定を優先するため、
+// codexArgsControlTrust は trust に関わりうる profile または projects 設定を優先するため、
 // 追加の process override を抑止する。-- より後ろは prompt なので option として読まない。
 func codexArgsControlTrust(args []string) bool {
 	for index := 0; index < len(args); index++ {
@@ -185,8 +226,22 @@ func codexArgsControlTrust(args []string) bool {
 			return false
 		}
 		switch {
-		case arg == "-p" || arg == "--profile" || strings.HasPrefix(arg, "-p=") || strings.HasPrefix(arg, "--profile="):
-			return true
+		case arg == "-p" || arg == "--profile":
+			if index+1 >= len(args) {
+				return true
+			}
+			index++
+			if codexProfileControlsTrust(args[index]) {
+				return true
+			}
+		case strings.HasPrefix(arg, "--profile="):
+			if codexProfileControlsTrust(strings.TrimPrefix(arg, "--profile=")) {
+				return true
+			}
+		case strings.HasPrefix(arg, "-p"):
+			if codexProfileControlsTrust(strings.TrimPrefix(strings.TrimPrefix(arg, "-p"), "=")) {
+				return true
+			}
 		case arg == "-c" || arg == "--config":
 			if index+1 >= len(args) {
 				return false
